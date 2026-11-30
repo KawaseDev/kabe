@@ -1,0 +1,19 @@
+[package]
+name = "wpe-wayland"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wpe-core = { path = "../wpe-core" }
+wpe-video = { path = "../wpe-video" }
+anyhow.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+ahash.workspace = true
+libc.workspace = true
+khronos-egl.workspace = true
+wayland-client.workspace = true
+wayland-egl.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true

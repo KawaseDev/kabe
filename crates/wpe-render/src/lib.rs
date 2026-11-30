@@ -22,6 +22,6 @@ pub use audio::{AudioCapture, AudioSpectrum};
 pub use egl_ctx::{EglContext, EglSurfaceTarget, ImportedDmaBuf};
 pub use fbo_pool::{Fbo, FboPool, compute_effect_fbo_size};
 pub use gpu_tex::{AnimatedTexSource, GpuTexture};
-pub use scene_renderer::{RenderOptions, RenderStats, SceneRenderer};
+pub use scene_renderer::{CursorEventKind, RenderOptions, RenderStats, SceneRenderer};
 pub use shader_gl::{GlProgram, ProgramCache};
 pub use text::TextRenderer;

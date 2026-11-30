@@ -28,6 +28,8 @@ pub struct MonitorHyprState {
     pub width: u32,
     pub height: u32,
     pub scale: f32,
+    /// Hyprland monitor transform (`0..=7`; odd values swap logical width/height).
+    pub transform: i32,
     pub active_workspace_id: i64,
     pub active_workspace_name: String,
     pub special_workspace_id: Option<i64>,
@@ -37,6 +39,53 @@ pub struct MonitorHyprState {
     pub has_true_fullscreen: bool,
     /// Monitor DPMS power state reported by Hyprland (`dpmsStatus`).
     pub dpms_on: bool,
+}
+
+impl MonitorHyprState {
+    /// Effective logical dimensions `(width, height)` in Hyprland's global cursor coordinate space,
+    /// accounting for fractional `scale` and 90°/270° `transform` rotation.
+    pub fn logical_size(&self) -> (f32, f32) {
+        let scale = if self.scale.is_finite() && self.scale > 0.01 {
+            self.scale
+        } else {
+            1.0
+        };
+        let (pw, ph) = if (self.transform & 1) != 0 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        (pw as f32 / scale, ph as f32 / scale)
+    }
+
+    /// Strict half-open containment `[x, x + logical_w) x [y, y + logical_h)` in global cursor space.
+    pub fn contains_cursor(&self, cursor: (f32, f32)) -> bool {
+        let (lw, lh) = self.logical_size();
+        if lw <= 0.0 || lh <= 0.0 {
+            return false;
+        }
+        let x0 = self.x as f32;
+        let y0 = self.y as f32;
+        cursor.0 >= x0 && cursor.0 < x0 + lw && cursor.1 >= y0 && cursor.1 < y0 + lh
+    }
+
+    /// Inclusive containment `[x, x + logical_w] x [y, y + logical_h]` (fallback for far edges).
+    pub fn contains_cursor_inclusive(&self, cursor: (f32, f32)) -> bool {
+        let (lw, lh) = self.logical_size();
+        if lw <= 0.0 || lh <= 0.0 {
+            return false;
+        }
+        let x0 = self.x as f32;
+        let y0 = self.y as f32;
+        cursor.0 >= x0 && cursor.0 <= x0 + lw && cursor.1 >= y0 && cursor.1 <= y0 + lh
+    }
+
+    /// Map global compositor cursor coordinates to `[0.0, 1.0]` top-down normalized coordinates
+    /// relative to this monitor's logical rectangle.
+    pub fn normalized_cursor(&self, cursor: (f32, f32)) -> (f32, f32) {
+        let (lw, lh) = self.logical_size();
+        HyprlandTracker::normalized_cursor_for_rect_f32(cursor, self.x as f32, self.y as f32, lw, lh)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -256,6 +305,54 @@ impl HyprlandTracker {
         }
     }
 
+    /// Find the Hyprland monitor whose logical rectangle contains `cursor`.
+    ///
+    /// Uses strict half-open bounds `[x, x + logical_w) x [y, y + logical_h)` first so shared
+    /// monitor edges (e.g. `x = 2560` between `DP-2` and `HDMI-A-2`) resolve unambiguously to the
+    /// right/bottom monitor, then falls back to inclusive bounds for outer desktop edges.
+    pub fn monitor_at_cursor(&self, cursor: (f32, f32)) -> Option<MonitorHyprState> {
+        let guard = self.state.read().ok()?;
+        guard
+            .monitors
+            .values()
+            .find(|m| m.contains_cursor(cursor))
+            .or_else(|| {
+                guard
+                    .monitors
+                    .values()
+                    .find(|m| m.contains_cursor_inclusive(cursor))
+            })
+            .cloned()
+    }
+
+    /// Map global compositor cursor coordinates to `[0.0, 1.0]` normalized coordinates
+    /// relative to the named monitor's logical rectangle (accounting for scale & rotation).
+    pub fn normalized_cursor_for_monitor(
+        &self,
+        output_name: &str,
+        cursor: (f32, f32),
+    ) -> Option<(f32, f32)> {
+        let mon = self.monitor_state(output_name)?;
+        Some(mon.normalized_cursor(cursor))
+    }
+
+    /// Map global compositor cursor coordinates to `[0.0, 1.0]` normalized coordinates
+    /// relative to a floating-point logical monitor rectangle.
+    pub fn normalized_cursor_for_rect_f32(
+        cursor: (f32, f32),
+        mon_x: f32,
+        mon_y: f32,
+        mon_w: f32,
+        mon_h: f32,
+    ) -> (f32, f32) {
+        if !mon_w.is_finite() || !mon_h.is_finite() || mon_w <= 0.0 || mon_h <= 0.0 {
+            return (0.5, 0.5);
+        }
+        let u = ((cursor.0 - mon_x) / mon_w).clamp(0.0, 1.0);
+        let v = ((cursor.1 - mon_y) / mon_h).clamp(0.0, 1.0);
+        (u, v)
+    }
+
     /// Map global compositor cursor coordinates to `[0.0, 1.0]` normalized coordinates
     /// relative to a monitor's logical rectangle.
     pub fn normalized_cursor_for_rect(
@@ -265,12 +362,13 @@ impl HyprlandTracker {
         mon_w: u32,
         mon_h: u32,
     ) -> (f32, f32) {
-        if mon_w == 0 || mon_h == 0 {
-            return (0.5, 0.5);
-        }
-        let u = ((cursor.0 - mon_x as f32) / mon_w as f32).clamp(0.0, 1.0);
-        let v = ((cursor.1 - mon_y as f32) / mon_h as f32).clamp(0.0, 1.0);
-        (u, v)
+        Self::normalized_cursor_for_rect_f32(
+            cursor,
+            mon_x as f32,
+            mon_y as f32,
+            mon_w as f32,
+            mon_h as f32,
+        )
     }
 }
 
@@ -555,6 +653,7 @@ pub fn parse_monitors_and_clients_json(
             let width = m.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
             let height = m.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
             let scale = m.get("scale").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+            let transform = m.get("transform").and_then(Value::as_i64).unwrap_or(0) as i32;
             let dpms_on = m
                 .get("dpmsStatus")
                 .and_then(Value::as_bool)
@@ -595,6 +694,7 @@ pub fn parse_monitors_and_clients_json(
                     width,
                     height,
                     scale,
+                    transform,
                     active_workspace_id,
                     active_workspace_name,
                     special_workspace_id,

@@ -72,7 +72,7 @@ impl Default for PerfConfig {
         Self {
             fps: 60,
             max_render_height: 1440,
-            effect_fbo_scale: 0.75,
+            effect_fbo_scale: 1.0,
             cache_static_layers: true,
             dpms_pause: true,
             fullscreen_pause: true,
@@ -189,7 +189,7 @@ impl CliArgs {
                 "--effect-scale" => {
                     out.perf.effect_fbo_scale = next(&mut i, a)?
                         .parse::<f32>()
-                        .unwrap_or(0.75)
+                        .unwrap_or(1.0)
                         .clamp(0.25, 1.0);
                 }
                 "--assets-dir" => out.assets_dir = Some(PathBuf::from(next(&mut i, a)?)),

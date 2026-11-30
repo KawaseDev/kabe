@@ -111,6 +111,8 @@ typedef struct WpeVideoCtx {
     uint32_t vpp_ring_idx;
     int vpp_ready;
     int vpp_failed;
+    uint32_t max_out_w;
+    uint32_t max_out_h;
 } WpeVideoCtx;
 
 static pthread_once_t g_ffmpeg_log_once = PTHREAD_ONCE_INIT;
@@ -460,34 +462,72 @@ static int vpp_init(WpeVideoCtx *ctx, VADisplay va_dpy, uint32_t w, uint32_t h) 
     return 0;
 }
 
+void wpe_vid_set_max_output_size(WpeVideoCtx *ctx, uint32_t max_w, uint32_t max_h) {
+    if (!ctx) {
+        return;
+    }
+    ctx->max_out_w = max_w;
+    ctx->max_out_h = max_h;
+}
+
 static int vpp_convert_to_rgb32(WpeVideoCtx *ctx,
                                 VADisplay va_dpy,
                                 VASurfaceID src_surf,
-                                uint32_t w,
-                                uint32_t h,
-                                VASurfaceID *out_surf) {
+                                uint32_t src_w,
+                                uint32_t src_h,
+                                VASurfaceID *out_surf,
+                                uint32_t *out_w,
+                                uint32_t *out_h) {
     if (ctx->vpp_failed) {
         return -1;
     }
-    if (vpp_init(ctx, va_dpy, w, h) < 0) {
+
+    uint32_t dst_w = src_w;
+    uint32_t dst_h = src_h;
+    if (ctx->max_out_w > 0 && ctx->max_out_h > 0 &&
+        (src_w > ctx->max_out_w || src_h > ctx->max_out_h)) {
+        if ((uint64_t)ctx->max_out_w * (uint64_t)src_h <=
+            (uint64_t)ctx->max_out_h * (uint64_t)src_w) {
+            dst_w = ctx->max_out_w & ~1u;
+            dst_h = (uint32_t)(((uint64_t)src_h * (uint64_t)ctx->max_out_w) / (uint64_t)src_w) & ~1u;
+        } else {
+            dst_h = ctx->max_out_h & ~1u;
+            dst_w = (uint32_t)(((uint64_t)src_w * (uint64_t)ctx->max_out_h) / (uint64_t)src_h) & ~1u;
+        }
+        if (dst_w < 2) {
+            dst_w = 2;
+        }
+        if (dst_h < 2) {
+            dst_h = 2;
+        }
+    }
+
+    if (vpp_init(ctx, va_dpy, dst_w, dst_h) < 0) {
         return -1;
     }
 
     VASurfaceID dst = ctx->vpp_surfaces[ctx->vpp_ring_idx % WPE_VPP_RING_SIZE];
     ctx->vpp_ring_idx++;
 
-    VARectangle region;
-    region.x = 0;
-    region.y = 0;
-    region.width = (unsigned short)w;
-    region.height = (unsigned short)h;
+    VARectangle src_region;
+    src_region.x = 0;
+    src_region.y = 0;
+    src_region.width = (unsigned short)src_w;
+    src_region.height = (unsigned short)src_h;
+
+    VARectangle dst_region;
+    dst_region.x = 0;
+    dst_region.y = 0;
+    dst_region.width = (unsigned short)dst_w;
+    dst_region.height = (unsigned short)dst_h;
 
     VAProcPipelineParameterBuffer param;
     memset(&param, 0, sizeof(param));
     param.surface = src_surf;
-    param.surface_region = &region;
-    param.output_region = &region;
+    param.surface_region = &src_region;
+    param.output_region = &dst_region;
     param.output_background_color = 0xFF000000u;
+    param.filter_flags = VA_FILTER_SCALING_HQ;
 
     switch (ctx->frame->colorspace) {
         case AVCOL_SPC_BT470BG:
@@ -500,7 +540,7 @@ static int vpp_convert_to_rgb32(WpeVideoCtx *ctx,
             break;
         case AVCOL_SPC_BT709:
         default:
-            param.surface_color_standard = (h >= 720) ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+            param.surface_color_standard = (src_h >= 720) ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
             break;
     }
     param.input_color_properties.color_range =
@@ -542,6 +582,8 @@ static int vpp_convert_to_rgb32(WpeVideoCtx *ctx,
     }
 
     *out_surf = dst;
+    *out_w = dst_w;
+    *out_h = dst_h;
     return 0;
 }
 
@@ -934,8 +976,11 @@ int32_t wpe_vid_export_dmabuf(WpeVideoCtx *ctx,
     VASurfaceID export_surf = surf_id;
     uint32_t vis_w = (uint32_t)ctx->frame->width;
     uint32_t vis_h = (uint32_t)ctx->frame->height;
+    uint32_t out_w = vis_w;
+    uint32_t out_h = vis_h;
     VASurfaceID rgb_surf = VA_INVALID_SURFACE;
-    if (vis_w > 0 && vis_h > 0 && vpp_convert_to_rgb32(ctx, va_dpy, surf_id, vis_w, vis_h, &rgb_surf) == 0) {
+    if (vis_w > 0 && vis_h > 0 &&
+        vpp_convert_to_rgb32(ctx, va_dpy, surf_id, vis_w, vis_h, &rgb_surf, &out_w, &out_h) == 0) {
         export_surf = rgb_surf;
     }
 
@@ -979,10 +1024,10 @@ int32_t wpe_vid_export_dmabuf(WpeVideoCtx *ctx,
         return -1;
     }
 
-    // Use visible coded video dimensions (not macroblock-aligned VA surface dims)
-    // so Wayland/EGL crop cleanly without bottom/right alignment padding bars.
-    out_desc->width = (uint32_t)ctx->frame->width;
-    out_desc->height = (uint32_t)ctx->frame->height;
+    // Use visible (or VPP-downscaled) video dimensions (not macroblock-aligned VA
+    // surface dims) so Wayland/EGL crop cleanly without bottom/right alignment bars.
+    out_desc->width = out_w;
+    out_desc->height = out_h;
     out_desc->surface_width = prime.width;
     out_desc->surface_height = prime.height;
     out_desc->fourcc = (used_composed && prime.num_layers == 1 && prime.layers[0].drm_format != 0)

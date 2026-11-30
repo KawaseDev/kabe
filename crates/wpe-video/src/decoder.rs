@@ -77,6 +77,8 @@ unsafe extern "C" {
 
     fn wpe_vid_get_info(ctx: *const WpeVideoCtx, out_info: *mut WpeVideoInfoC) -> i32;
 
+    fn wpe_vid_set_max_output_size(ctx: *mut WpeVideoCtx, max_w: u32, max_h: u32);
+
     fn wpe_vid_decode_next(
         ctx: *mut WpeVideoCtx,
         out_meta: *mut WpeFrameMetaC,
@@ -349,6 +351,15 @@ impl VideoDecoder {
             fps: raw.fps,
             codec_name,
             hw_accel: raw.hw_accel != 0,
+        }
+    }
+
+    /// Cap the maximum hardware VA-API VPP output dimensions while preserving
+    /// aspect ratio (downscale only; never upscales). Passing `(0, 0)` disables
+    /// the cap and exports at native coded resolution.
+    pub fn set_max_output_size(&mut self, max_w: u32, max_h: u32) {
+        unsafe {
+            wpe_vid_set_max_output_size(self.ctx, max_w, max_h);
         }
     }
 

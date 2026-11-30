@@ -2,12 +2,14 @@ pub mod geometry;
 pub mod noise;
 pub mod sim;
 
-pub use geometry::{ParticleVertex, build_geometry, build_geometry_culled};
+pub use geometry::{
+    ParticleVertex, build_geometry, build_geometry_culled, build_geometry_with_scale,
+};
 pub use noise::{curl_noise3d, simplex3d, simplex3d_grad};
 pub use sim::{
-    CP_FLAG_LOCK_TO_POINTER, CP_FLAG_WORLD_SPACE, EmitterState, MAX_PREWARM_STEPS, PREWARM_DT,
-    ParticleSystem, ResolvedInstanceOverride, RopeStyle, VORTEX_FLAG_INFINITE_AXIS,
-    VORTEX_FLAG_MAINTAIN_DISTANCE, VORTEX_FLAG_RING_SHAPE,
+    CP_FLAG_LOCK_TO_POINTER, CP_FLAG_WORLD_SPACE, EmitterState, MAX_PREWARM_STEPS, MAX_STEP_DT,
+    PARTICLE_FLAG_PERSPECTIVE, PREWARM_DT, ParticleSystem, ResolvedInstanceOverride, RopeStyle,
+    VORTEX_FLAG_INFINITE_AXIS, VORTEX_FLAG_MAINTAIN_DISTANCE, VORTEX_FLAG_RING_SHAPE,
 };
 
 #[cfg(test)]
@@ -246,8 +248,79 @@ mod tests {
         assert_eq!(sys.capacity(), 512);
         assert_eq!(sys.active_count(), 512);
         assert!(!sys.has_trail_history());
-        assert!(sys.elapsed_time() <= (MAX_PREWARM_STEPS as f32) * PREWARM_DT + 0.01);
+        assert!(sys.elapsed_time() <= (MAX_PREWARM_STEPS as f32) * MAX_STEP_DT + 0.01);
         assert_system_finite(&sys, "budget_cap");
+    }
+
+    #[test]
+    fn test_full_starttime_prewarm_and_perspective_and_scale_comp() {
+        let def = ParticleDef {
+            maxcount: 360,
+            starttime: 15.0,
+            flags: PARTICLE_FLAG_PERSPECTIVE,
+            emitters: vec![ParticleEmitter::SphereRandom(SphereRandomEmitter {
+                origin: Vec3::new(0.0, 550.0, 0.0),
+                directions: Vec3::new(1.0, 0.03, 1.0),
+                sign: Vec3::new(0.0, 0.0, 1.0),
+                distancemin: Vec3::splat(10.0),
+                distancemax: Vec3::splat(1000.0),
+                rate: 25.0,
+                ..Default::default()
+            })],
+            initializers: vec![
+                ParticleInitializer::LifetimeRandom {
+                    min: 8.0,
+                    max: 20.0,
+                    exponent: 1.0,
+                },
+                ParticleInitializer::SizeRandom {
+                    min: 20.0,
+                    max: 20.0,
+                    exponent: 1.0,
+                },
+                ParticleInitializer::VelocityRandom {
+                    min: Vec3::new(-10.0, -50.0, 0.0),
+                    max: Vec3::new(-37.0, -90.0, 0.0),
+                },
+            ],
+            operators: vec![ParticleOperator::Movement {
+                drag: 0.0,
+                gravity: Vec3::ZERO,
+            }],
+            ..Default::default()
+        };
+        let ov = ResolvedInstanceOverride {
+            speed: 0.55,
+            ..Default::default()
+        };
+        let sys = ParticleSystem::new(def, ov, 360);
+        // Full 15.0s starttime MUST be pre-warmed (previously truncated at 4.0s!)
+        assert!(
+            (sys.elapsed_time() - 15.0).abs() < 0.05,
+            "expected full 15.0s prewarm, got {}",
+            sys.elapsed_time()
+        );
+        // Particles should have spread well below the spawn strip (y=550 down toward y=0)
+        let min_y = sys.pos[..sys.active_count()]
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            min_y < 150.0,
+            "expected snowflakes to fall well below spawn strip during 15s prewarm, min_y={min_y}"
+        );
+
+        // Perspective foreshortening must shrink particles with large +Z, and scale comp must adjust quad width.
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        sys.build_geometry_with_scale(None, None, Vec2::new(0.5, 1.0), &mut verts, &mut indices);
+        assert!(!verts.is_empty());
+        // First quad width should be half of height (due to comp=(0.5, 1.0)) and shrunk by persp (< 20.0).
+        let q0 = &verts[0..4];
+        let w = (q0[1].pos[0] - q0[0].pos[0]).abs();
+        let h = (q0[3].pos[1] - q0[0].pos[1]).abs();
+        assert!((w * 2.0 - h).abs() < 1e-3, "expected w*2 == h, got w={w} h={h}");
+        assert!(h < 20.0, "expected perspective-foreshortened height < 20.0, got {h}");
     }
 
     #[test]

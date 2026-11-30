@@ -14,6 +14,7 @@ const GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: u32 = 0x83F3;
 const GL_COMPRESSED_RGBA_BPTC_UNORM: u32 = 0x8E8C;
 const GL_ETC1_RGB8_OES: u32 = 0x8D64;
 const GL_COMPRESSED_RGBA8_ETC2_EAC: u32 = 0x9278;
+const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
 
 /// Dynamic/animated backing source for a [`GpuTexture`].
 pub enum AnimatedTexSource {
@@ -336,6 +337,11 @@ impl GpuTexture {
                                 self.img_height = h;
                             }
                             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                            if !self.flags.contains(TexFlags::NO_INTERPOLATION)
+                                && (self.tex_width > 1 || self.tex_height > 1)
+                            {
+                                gl.generate_mipmap(glow::TEXTURE_2D);
+                            }
                             gl.bind_texture(glow::TEXTURE_2D, None);
                         }
                         true
@@ -385,6 +391,11 @@ impl GpuTexture {
                         glow::PixelUnpackData::Slice(Some(&frame.rgba)),
                     );
                     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                    if !self.flags.contains(TexFlags::NO_INTERPOLATION)
+                        && (self.tex_width > 1 || self.tex_height > 1)
+                    {
+                        gl.generate_mipmap(glow::TEXTURE_2D);
+                    }
                     gl.bind_texture(glow::TEXTURE_2D, None);
                 }
                 true
@@ -484,6 +495,9 @@ fn apply_sampler_params(gl: &glow::Context, flags: TexFlags, has_mipmaps: bool) 
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min_filter);
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, mag_filter);
+        if !flags.contains(TexFlags::NO_INTERPOLATION) {
+            gl.tex_parameter_f32(glow::TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8.0);
+        }
     }
 }
 
@@ -518,8 +532,13 @@ fn upload_rgba8_texture(
             glow::PixelUnpackData::Slice(Some(&rgba[..expected])),
         );
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
-        apply_sampler_params(gl, flags, false);
+        let gen_mips = !flags.contains(TexFlags::NO_INTERPOLATION) && (w > 1 || h > 1);
+        if gen_mips {
+            gl.generate_mipmap(glow::TEXTURE_2D);
+        } else {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+        }
+        apply_sampler_params(gl, flags, gen_mips);
         gl.bind_texture(glow::TEXTURE_2D, None);
         Ok(tex)
     }
@@ -663,9 +682,20 @@ fn upload_raw_mipmaps(
         }
 
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-        let max_level = (uploaded_levels - 1).max(0);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max_level);
-        apply_sampler_params(gl, flags, uploaded_levels > 1);
+        let is_compressed = compressed_block_bytes(format).is_some();
+        let can_gen_mips = !is_compressed
+            && uploaded_levels == 1
+            && !flags.contains(TexFlags::NO_INTERPOLATION)
+            && (mip0_w > 1 || mip0_h > 1);
+        let has_mipmaps = if can_gen_mips {
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            true
+        } else {
+            let max_level = (uploaded_levels - 1).max(0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, max_level);
+            uploaded_levels > 1
+        };
+        apply_sampler_params(gl, flags, has_mipmaps);
         gl.bind_texture(glow::TEXTURE_2D, None);
 
         Ok((tex, mip0_w, mip0_h))

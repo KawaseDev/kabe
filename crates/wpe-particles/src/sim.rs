@@ -11,10 +11,13 @@ use crate::noise::curl_noise3d;
 
 /// Fixed timestep used for pre-warming (`starttime`) particle systems.
 pub const PREWARM_DT: f32 = 1.0 / 30.0;
-/// Maximum number of pre-warm steps on creation so startup remains instant.
-pub const MAX_PREWARM_STEPS: usize = 120;
+/// Maximum number of pre-warm steps on creation so startup remains instant while
+/// simulating full `starttime` values (e.g. 15s–20s snow presets).
+pub const MAX_PREWARM_STEPS: usize = 240;
 /// Maximum delta time accepted by a single `update()` step to prevent physics blowups.
-const MAX_STEP_DT: f32 = 0.1;
+pub const MAX_STEP_DT: f32 = 0.1;
+/// Particle system flag bit: perspective Z-foreshortening (`flags & 4`, e.g. `snowperspective`).
+pub const PARTICLE_FLAG_PERSPECTIVE: u32 = 1 << 2;
 /// Control point flag bit: lock control point position to mouse/pointer.
 pub const CP_FLAG_LOCK_TO_POINTER: u32 = 1 << 0;
 /// Control point flag bit: interpret control point in world space.
@@ -451,19 +454,16 @@ impl ParticleSystem {
         sys
     }
 
-    /// Pre-warm the particle system for `def.starttime` seconds using fixed 1/30s steps
-    /// (capped at `MAX_PREWARM_STEPS` = 120 so startup remains instant).
+    /// Pre-warm the particle system for `def.starttime` seconds using up to `MAX_PREWARM_STEPS`
+    /// steps, stretching `step_dt = starttime / steps` (clamped to `MAX_STEP_DT`) so long
+    /// `starttime` values (like 15s/20s snow presets) simulate their full duration on load.
     fn prewarm(&mut self) {
         let start = sanitize_non_neg(self.def.starttime, 0.0);
         if start <= 0.0 || self.cap == 0 {
             return;
         }
         let steps = ((start / PREWARM_DT).ceil() as usize).clamp(1, MAX_PREWARM_STEPS);
-        let step_dt = if steps == 1 && start < PREWARM_DT {
-            start
-        } else {
-            PREWARM_DT
-        };
+        let step_dt = (start / (steps as f32)).min(MAX_STEP_DT);
         for _ in 0..steps {
             self.update(step_dt, Vec2::ZERO, 0.0);
         }
@@ -858,11 +858,10 @@ impl ParticleSystem {
             }
         }
 
-        // 3. Apply resolved instance overrides
+        // 3. Apply resolved instance overrides (note: `overrides.speed` scales operator dt once in `step_operators`)
         lifetime = (lifetime * self.overrides.lifetime).max(0.001);
         size = (size * self.overrides.size).max(0.0);
         alpha = (alpha * self.overrides.alpha).clamp(0.0, 1.0);
-        vel *= self.overrides.speed;
         if let Some(c) = self.overrides.color {
             color = c;
         }

@@ -3,8 +3,9 @@ pub mod dmabuf;
 pub mod hyprland;
 
 pub use client::{
-    DiscoveredGlobals, DiscoveredOutput, MonitorRequest, OutputSurfaceInfo, SurfaceMode,
-    WaylandApp, discover_wayland_globals, parse_layer, probe_dmabuf_import,
+    BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, DiscoveredGlobals, DiscoveredOutput, MonitorRequest,
+    OutputSurfaceInfo, SurfaceMode, WaylandApp, WaylandPointerEvent, discover_wayland_globals,
+    parse_layer, probe_dmabuf_import,
 };
 pub use dmabuf::{
     BufferTag, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, ViewportTransform, apply_viewport,
@@ -213,17 +214,20 @@ mod tests {
         assert!(globals.has_layer_shell, "zwlr_layer_shell_v1 missing");
         assert!(globals.has_linux_dmabuf, "zwp_linux_dmabuf_v1 missing");
         assert!(globals.has_viewporter, "wp_viewporter missing");
+        assert!(globals.has_seat, "wl_seat missing");
         assert!(!globals.outputs.is_empty(), "no Wayland outputs discovered");
 
         let names: Vec<&str> = globals.outputs.iter().map(|o| o.name.as_str()).collect();
         eprintln!(
-            "Live Wayland globals OK: layer_shell=v{}, dmabuf=v{} ({} format/mod pairs), viewporter={}, xdg_output={}, output_power={}, outputs={:?}",
+            "Live Wayland globals OK: layer_shell=v{}, dmabuf=v{} ({} format/mod pairs), viewporter={}, xdg_output={}, output_power={}, seat=v{} (pointer={}), outputs={:?}",
             globals.layer_shell_version,
             globals.dmabuf_version,
             globals.dmabuf_formats.len(),
             globals.has_viewporter,
             globals.has_xdg_output,
             globals.has_output_power,
+            globals.seat_version,
+            globals.has_pointer,
             globals
                 .outputs
                 .iter()
@@ -285,5 +289,62 @@ mod tests {
             probe_ok,
             "expected live Hyprland compositor to accept zero-copy VA-API NV12 DMABUF"
         );
+    }
+
+    #[test]
+    fn hyprland_multi_monitor_cursor_mapping_and_scaling() {
+        let monitors_json = r#"[
+            {
+                "id": 0, "name": "DP-2", "x": 0, "y": 0, "width": 2560, "height": 1440,
+                "scale": 1.0, "transform": 0, "dpmsStatus": true,
+                "activeWorkspace": { "id": 1, "name": "1" },
+                "specialWorkspace": { "id": 0, "name": "" }
+            },
+            {
+                "id": 1, "name": "HDMI-A-2", "x": 2560, "y": 0, "width": 1920, "height": 1080,
+                "scale": 1.0, "transform": 0, "dpmsStatus": true,
+                "activeWorkspace": { "id": 2, "name": "2" },
+                "specialWorkspace": { "id": 0, "name": "" }
+            },
+            {
+                "id": 2, "name": "DP-3", "x": 4480, "y": 0, "width": 3840, "height": 2160,
+                "scale": 1.5, "transform": 1, "dpmsStatus": true,
+                "activeWorkspace": { "id": 3, "name": "3" },
+                "specialWorkspace": { "id": 0, "name": "" }
+            }
+        ]"#;
+
+        let parsed = parse_monitors_and_clients_json(monitors_json, "[]")
+            .expect("parse monitors JSON");
+
+        let dp2 = parsed.get("DP-2").expect("DP-2");
+        let hdmi = parsed.get("HDMI-A-2").expect("HDMI-A-2");
+        let dp3 = parsed.get("DP-3").expect("DP-3");
+
+        assert_eq!(dp2.logical_size(), (2560.0, 1440.0));
+        assert_eq!(hdmi.logical_size(), (1920.0, 1080.0));
+        // Rotated 90deg (transform=1) and scaled 1.5x -> logical (2160/1.5, 3840/1.5) = (1440, 2560)
+        assert_eq!(dp3.logical_size(), (1440.0, 2560.0));
+
+        // Center of DP-2
+        assert!(dp2.contains_cursor((1280.0, 720.0)));
+        assert!(!hdmi.contains_cursor((1280.0, 720.0)));
+        let (u, v) = dp2.normalized_cursor((1280.0, 720.0));
+        assert!((u - 0.5).abs() < 1e-6 && (v - 0.5).abs() < 1e-6);
+
+        // Shared edge x=2560 belongs strictly to HDMI-A-2, not DP-2!
+        assert!(!dp2.contains_cursor((2560.0, 540.0)));
+        assert!(hdmi.contains_cursor((2560.0, 540.0)));
+        let (u, v) = hdmi.normalized_cursor((2560.0, 540.0));
+        assert!((u - 0.0).abs() < 1e-6 && (v - 0.5).abs() < 1e-6);
+
+        // Center of HDMI-A-2: x = 2560 + 960 = 3520, y = 540
+        let (u, v) = hdmi.normalized_cursor((3520.0, 540.0));
+        assert!((u - 0.5).abs() < 1e-6 && (v - 0.5).abs() < 1e-6);
+
+        // Rotated HiDPI DP-3 center: x = 4480 + 720 = 5200, y = 1280
+        assert!(dp3.contains_cursor((5200.0, 1280.0)));
+        let (u, v) = dp3.normalized_cursor((5200.0, 1280.0));
+        assert!((u - 0.5).abs() < 1e-6 && (v - 0.5).abs() < 1e-6);
     }
 }

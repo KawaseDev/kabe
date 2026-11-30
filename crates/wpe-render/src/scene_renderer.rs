@@ -41,6 +41,17 @@ use crate::text::TextRenderer;
 // Public configuration & telemetry structs
 // ============================================================================
 
+/// Interactive pointer event forwarded into Wallpaper Engine SceneScripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorEventKind {
+    Down,
+    Up,
+    Move,
+    Click,
+    Enter,
+    Leave,
+}
+
 /// Runtime rendering switches (audio, particles, mouse, parallax, VA-API).
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
@@ -925,9 +936,12 @@ pub struct SceneRenderer {
 
     // Runtime state
     runtime_sec: f32,
+    last_dt: f32,
     frame_count: u64,
     pointer_norm: Vec2,
     prev_pointer_norm: Vec2,
+    pointer_left_down: bool,
+    pointer_initialized: bool,
     parallax_pos: Vec2,
     dynamic_effect_scale: f32,
     stats: RenderStats,
@@ -980,9 +994,6 @@ impl SceneRenderer {
     ) -> Result<Self> {
         let load_start = Instant::now();
 
-        // Clamp internal render height to perf.max_render_height while keeping aspect ratio exact.
-        let (rw, rh) = clamp_render_size(render_w.max(1), render_h.max(1), perf.max_render_height);
-
         let scene_file = if project.file.is_empty() {
             "scene.json"
         } else {
@@ -995,7 +1006,16 @@ impl SceneRenderer {
             .with_context(|| format!("failed to parse {scene_file}"))?;
 
         let props = &project.properties;
-        let (ortho_w, ortho_h) = resolve_ortho_size(&scene, rw, rh);
+        let (ortho_w, ortho_h) = resolve_ortho_size(&scene, render_w.max(1), render_h.max(1));
+        // Preserve exact scene `ortho_w / ortho_h` aspect ratio on master FBO (prevents ultrawide
+        // or portrait scenes from being squished into 16:9 before blitting!).
+        let (rw, rh) = compute_master_fbo_size(
+            render_w.max(1),
+            render_h.max(1),
+            ortho_w,
+            ortho_h,
+            perf.max_render_height,
+        );
         let clear_color = scene.general.clear_color.resolve(props);
         let bloom_enabled = scene.general.bloom.resolve(props);
         let bloom_strength = scene.general.bloom_strength.resolve(props);
@@ -1237,6 +1257,7 @@ impl SceneRenderer {
                         &mut program_cache,
                         &fallback_quad_rc,
                         tobj,
+                        Vec2::new(scale.x, scale.y),
                         opts.prefer_vaapi,
                         &mut shader_errors,
                         &mut scene_uses_audio,
@@ -1516,6 +1537,8 @@ impl SceneRenderer {
             "SceneRenderer loaded"
         );
 
+        let default_dt = 1.0 / (perf.fps.max(1) as f32);
+
         Ok(Self {
             gl,
             perf,
@@ -1540,9 +1563,12 @@ impl SceneRenderer {
             shake_roughness,
             shake_speed,
             runtime_sec: 0.0,
+            last_dt: default_dt,
             frame_count: 0,
             pointer_norm: Vec2::splat(0.5),
             prev_pointer_norm: Vec2::splat(0.5),
+            pointer_left_down: false,
+            pointer_initialized: false,
             parallax_pos: Vec2::ZERO,
             dynamic_effect_scale: 1.0,
             stats: RenderStats {
@@ -1588,6 +1614,59 @@ impl SceneRenderer {
         (self.render_w, self.render_h)
     }
 
+    /// Scene orthogonal projection coordinate space `(ortho_w, ortho_h)`.
+    pub fn ortho_size(&self) -> (f32, f32) {
+        (self.ortho_w, self.ortho_h)
+    }
+
+    /// Exact aspect ratio (`master_w / master_h`) of the internal master FBO (matches `ortho_w / ortho_h`).
+    pub fn master_aspect(&self) -> f32 {
+        (self.render_w.max(1) as f32) / (self.render_h.max(1) as f32)
+    }
+
+    /// Update pointer normalized coordinates (`[0..1]`, top-down Y) and primary mouse button state
+    /// for interactive shaders (`g_PointerPosition`, `g_PointerState`) and SceneScripts.
+    pub fn set_pointer_state(&mut self, pointer_norm: Vec2, left_down: bool) {
+        if !self.opts.disable_mouse && pointer_norm.is_finite() {
+            self.pointer_norm = pointer_norm.clamp(Vec2::ZERO, Vec2::ONE);
+            if !self.pointer_initialized {
+                self.prev_pointer_norm = self.pointer_norm;
+                self.pointer_initialized = true;
+            }
+        }
+        self.pointer_left_down = left_down;
+        self.script_engine.state_mut().cursor_left_down = left_down;
+    }
+
+    /// Dispatch a pointer event (`Down`, `Up`, `Move`, `Click`, `Enter`, `Leave`) in scene world
+    /// coordinates (`0..ortho_w`, `0..ortho_h`, Y-up) into all SceneScripts (e.g. draggable windows).
+    pub fn dispatch_cursor_event(&mut self, kind: CursorEventKind, world_pos: Vec2) {
+        if self.opts.disable_mouse || !world_pos.is_finite() {
+            return;
+        }
+        match kind {
+            CursorEventKind::Down => {
+                self.pointer_left_down = true;
+                self.script_engine.state_mut().cursor_left_down = true;
+            }
+            CursorEventKind::Up => {
+                self.pointer_left_down = false;
+                self.script_engine.state_mut().cursor_left_down = false;
+            }
+            _ => {}
+        }
+        let hook = match kind {
+            CursorEventKind::Down => "cursorDown",
+            CursorEventKind::Up => "cursorUp",
+            CursorEventKind::Move => "cursorMove",
+            CursorEventKind::Click => "cursorClick",
+            CursorEventKind::Enter => "cursorEnter",
+            CursorEventKind::Leave => "cursorLeave",
+        };
+        self.script_engine
+            .dispatch_cursor_event(hook, None, world_pos);
+    }
+
     /// Update simulation (scripts, animations, animated textures, particles, parallax) and
     /// render the entire scene ONCE into the master FBO, returning its color texture.
     pub fn update_and_render(&mut self, dt: f32, pointer_norm: Vec2) -> Result<glow::Texture> {
@@ -1598,15 +1677,25 @@ impl SceneRenderer {
             1.0 / 60.0
         };
         self.runtime_sec += dt;
+        self.last_dt = if dt > 1e-4 {
+            dt.clamp(1.0 / 240.0, 1.0 / 15.0)
+        } else {
+            1.0 / (self.perf.fps.max(1) as f32)
+        };
         self.fbo_pool.next_frame();
 
         // Update pointer & smoothed parallax
-        self.prev_pointer_norm = self.pointer_norm;
         let ptr = if self.opts.disable_mouse || !pointer_norm.is_finite() {
             Vec2::splat(0.5)
         } else {
             pointer_norm.clamp(Vec2::ZERO, Vec2::ONE)
         };
+        if !self.pointer_initialized {
+            self.prev_pointer_norm = ptr;
+            self.pointer_initialized = true;
+        } else {
+            self.prev_pointer_norm = self.pointer_norm;
+        }
         self.pointer_norm = ptr;
 
         if self.parallax_enabled {
@@ -2481,15 +2570,12 @@ impl SceneRenderer {
         }
 
         // EFFECT PIPELINE: Render base into pooled offscreen FBO A (top-down .tex orientation!)
-        let any_blur = {
-            let LayerPayload::Image(ref img_rt) = self.layers[layer_idx].payload else {
-                return;
-            };
-            img_rt.effects.iter().enumerate().any(|(ei, e)| {
-                eff_vis_list.get(ei).copied().unwrap_or(true)
-                    && e.passes.iter().any(|p| p.is_blur_or_bloom)
-            })
-        };
+        // Keep main layer FBO sharp (`is_blur_or_bloom = false`); only internal blur/bloom scratch
+        // FBOs inside `run_effects_on_fbo` downsample!
+        let has_puppet = matches!(
+            &self.layers[layer_idx].payload,
+            LayerPayload::Image(img_rt) if img_rt.puppet.is_some()
+        );
 
         let (eff_w, eff_h) = compute_effect_fbo_size(
             size.x.round().max(1.0) as u32,
@@ -2498,7 +2584,7 @@ impl SceneRenderer {
             self.render_h,
             1.0,
             self.perf.effect_fbo_scale,
-            any_blur,
+            false,
             self.dynamic_effect_scale,
         );
 
@@ -2564,16 +2650,22 @@ impl SceneRenderer {
             let base_ortho =
                 Mat4::orthographic_rh_gl(-half_w, half_w, half_h, -half_h, -10000.0, 10000.0);
             let unit_scaled = Mat4::from_scale(Vec3::new(size.x.max(1.0), size.y.max(1.0), 1.0));
-            // Write straight un-premultiplied RGBA into cleared FBO (blending = Normal/disabled),
-            // applying the layer's base color4 so effects operate on the tinted base and can emit
-            // independent colors (e.g. audio bars / glow / tint).
+            // For single quads, write straight un-premultiplied RGBA (`BlendMode::Normal`).
+            // For multi-part puppet meshes (overlapping hair/eyes/body/dress sub-parts), enable
+            // `blending` (typically `Translucent`) so transparent padding on front sub-parts never
+            // overwrites and erases underlying body/face triangles!
+            let base_blend = if has_puppet {
+                blending
+            } else {
+                BlendMode::Normal
+            };
             self.draw_image_base(
                 layer_idx,
                 base_ortho,
                 Mat4::IDENTITY,
                 unit_scaled,
                 color4,
-                BlendMode::Normal,
+                base_blend,
                 &bone_worlds,
                 bg_tex,
                 audio,
@@ -2771,7 +2863,7 @@ impl SceneRenderer {
         prog.set_f32(&self.gl, "g_UserAlpha", color4.w);
         prog.set_f32(&self.gl, "g_Brightness", img_rt.brightness_default);
         prog.set_f32(&self.gl, "g_Time", self.runtime_sec);
-        prog.set_f32(&self.gl, "g_Frametime", 1.0 / (self.perf.fps.max(1) as f32));
+        prog.set_f32(&self.gl, "g_Frametime", self.last_dt);
         prog.set_vec3(
             &self.gl,
             "g_Screen",
@@ -2783,6 +2875,16 @@ impl SceneRenderer {
         );
         prog.set_vec2(&self.gl, "g_PointerPosition", self.pointer_norm);
         prog.set_vec2(&self.gl, "g_PointerPositionLast", self.prev_pointer_norm);
+        prog.set_vec4(
+            &self.gl,
+            "g_PointerState",
+            Vec4::new(
+                self.pointer_norm.x,
+                self.pointer_norm.y,
+                if self.pointer_left_down { 1.0 } else { 0.0 },
+                0.0,
+            ),
+        );
         prog.set_vec2(&self.gl, "g_ParallaxPosition", self.parallax_pos);
         prog.set_vec3(&self.gl, "g_LightAmbientColor", Vec3::ONE);
         prog.set_vec3(&self.gl, "g_LightSkylightColor", Vec3::splat(0.5));
@@ -2863,13 +2965,24 @@ impl SceneRenderer {
                 _ => continue,
             };
 
-            // Acquire temporary named FBOs declared by this effect
+            // Acquire temporary or persistent named FBOs declared by this effect
             let mut temp_fbos: AHashMap<String, Fbo> = AHashMap::new();
             for spec in &fbo_specs {
                 let is_float = spec.format.to_ascii_lowercase().contains("16f")
                     || spec.format.to_ascii_lowercase().contains("rgba16");
                 let (fw, fh) = if let (Some(w), Some(h)) = (spec.width, spec.height) {
                     (w.clamp(1, self.render_w), h.clamp(1, self.render_h))
+                } else if let Some(fit) = spec.fit
+                    && fit.is_finite()
+                    && fit > 1.0
+                {
+                    let lw = layer_size.x.max(1.0);
+                    let lh = layer_size.y.max(1.0);
+                    let scale = fit / lw.max(lh);
+                    (
+                        (lw * scale).round().clamp(1.0, self.render_w.max(1) as f32) as u32,
+                        (lh * scale).round().clamp(1.0, self.render_h.max(1) as f32) as u32,
+                    )
                 } else {
                     compute_effect_fbo_size(
                         layer_size.x.round().max(1.0) as u32,
@@ -3176,6 +3289,9 @@ impl SceneRenderer {
                 } else {
                     (vp * quad_model) * Mat4::from_scale(Vec3::new(0.5, -0.5, 1.0))
                 };
+                let effect_tex_proj =
+                    (vp * quad_model) * Mat4::from_scale(Vec3::new(0.5, 0.5, 1.0));
+                let effect_tex_proj_inv = effect_tex_proj.inverse();
                 prog.set_mat4(&self.gl, "g_ModelViewProjectionMatrix", &effect_proj);
                 prog.set_mat4(
                     &self.gl,
@@ -3183,21 +3299,26 @@ impl SceneRenderer {
                     &effect_proj.inverse(),
                 );
                 prog.set_mat4(&self.gl, "g_EffectModelViewProjectionMatrix", &effect_mvp);
+                prog.set_mat4(
+                    &self.gl,
+                    "g_EffectModelViewProjectionMatrixInverse",
+                    &effect_mvp.inverse(),
+                );
                 prog.set_mat4(&self.gl, "g_ModelMatrix", &world_mat);
                 prog.set_mat4(&self.gl, "g_ModelMatrixInverse", &world_mat.inverse());
                 prog.set_mat4(
                     &self.gl,
                     "g_EffectTextureProjectionMatrix",
-                    &Mat4::IDENTITY,
+                    &effect_tex_proj,
                 );
                 prog.set_mat4(
                     &self.gl,
                     "g_EffectTextureProjectionMatrixInverse",
-                    &Mat4::IDENTITY,
+                    &effect_tex_proj_inv,
                 );
                 prog.set_f32(&self.gl, "g_TextureReductionScale", 1.0);
                 prog.set_f32(&self.gl, "g_Time", self.runtime_sec);
-                prog.set_f32(&self.gl, "g_Frametime", 1.0 / (self.perf.fps.max(1) as f32));
+                prog.set_f32(&self.gl, "g_Frametime", self.last_dt);
                 prog.set_f32(&self.gl, "g_Daytime", self.script_engine.state().time_of_day);
                 prog.set_vec3(
                     &self.gl,
@@ -3210,6 +3331,16 @@ impl SceneRenderer {
                 );
                 prog.set_vec2(&self.gl, "g_PointerPosition", self.pointer_norm);
                 prog.set_vec2(&self.gl, "g_PointerPositionLast", self.prev_pointer_norm);
+                prog.set_vec4(
+                    &self.gl,
+                    "g_PointerState",
+                    Vec4::new(
+                        self.pointer_norm.x,
+                        self.pointer_norm.y,
+                        if self.pointer_left_down { 1.0 } else { 0.0 },
+                        0.0,
+                    ),
+                );
                 prog.set_vec2(&self.gl, "g_ParallaxPosition", self.parallax_pos);
                 prog.set_vec4(&self.gl, "g_Color4", color4);
                 prog.set_vec3(&self.gl, "g_Color", color4.truncate());
@@ -3327,13 +3458,33 @@ impl SceneRenderer {
             }
             self.stats.active_particles += active as u32;
 
+            let child_mat = world_mat
+                * Mat4::from_translation(em.local_offset)
+                * Mat4::from_scale(em.local_scale);
+            let mvp = vp * child_mat;
+            let gpu_tex = self.tex_store.get(em.tex_idx);
+
+            // Compensate particle quad axes for non-uniform layer scale (e.g. 1.66 x 1.09 on
+            // ultrawide snow emitters) so emitter positions span the scene while particle quads
+            // stay crisp and circular with accurate texture aspect ratio!
+            let sx = child_mat.col(0).truncate().length().max(1e-4);
+            let sy = child_mat.col(1).truncate().length().max(1e-4);
+            let s_uni = sx.min(sy);
+            let tex_ratio = (gpu_tex.img_height.max(1) as f32) / (gpu_tex.img_width.max(1) as f32);
+            let quad_comp = Vec2::new(s_uni / sx, (s_uni / sy) * tex_ratio);
+
             let frames_opt = if em.sprite_uv_rects.is_empty() {
                 None
             } else {
                 Some(em.sprite_uv_rects.as_slice())
             };
-            em.system
-                .build_geometry(frames_opt, &mut em.verts_scratch, &mut em.indices_scratch);
+            em.system.build_geometry_with_scale(
+                frames_opt,
+                None,
+                quad_comp,
+                &mut em.verts_scratch,
+                &mut em.indices_scratch,
+            );
 
             if em.verts_scratch.is_empty() || em.indices_scratch.is_empty() {
                 continue;
@@ -3368,12 +3519,6 @@ impl SceneRenderer {
                     .buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, 0, ibytes);
             }
 
-            let child_mat = world_mat
-                * Mat4::from_translation(em.local_offset)
-                * Mat4::from_scale(em.local_scale);
-            let mvp = vp * child_mat;
-
-            let gpu_tex = self.tex_store.get(em.tex_idx);
             em.blending.apply(&self.gl);
             unsafe {
                 self.gl.active_texture(glow::TEXTURE0);
@@ -3447,7 +3592,11 @@ impl SceneRenderer {
             }
         }
 
-        let (tex, quad_size, brightness, has_vis_eff, bake_once, has_baked, changed) = {
+        let world_scale = Vec2::new(
+            world_mat.col(0).truncate().length(),
+            world_mat.col(1).truncate().length(),
+        );
+        let (tex, quad_size, tex_px_size, brightness, has_vis_eff, bake_once, has_baked, changed) = {
             let LayerPayload::Text(ref mut text_rt) = self.layers[layer_idx].payload else {
                 return;
             };
@@ -3456,6 +3605,7 @@ impl SceneRenderer {
                 text_str,
                 text_rt.pointsize_default,
                 text_rt.size,
+                world_scale,
                 halign,
                 valign,
                 text_rt.padding,
@@ -3480,6 +3630,7 @@ impl SceneRenderer {
             (
                 text_rt.renderer.tex,
                 sz,
+                (text_rt.renderer.tex_width, text_rt.renderer.tex_height),
                 text_rt.brightness_default,
                 any_vis,
                 text_rt.bake_once,
@@ -3541,10 +3692,10 @@ impl SceneRenderer {
             return;
         }
 
-        // Run effects on text layer FBO
+        // Run effects on text layer FBO at full supersampled text resolution (capped to master FBO)
         let (eff_w, eff_h) = compute_effect_fbo_size(
-            quad_size.x.round().max(1.0) as u32,
-            quad_size.y.round().max(1.0) as u32,
+            tex_px_size.0.max(quad_size.x.round().max(1.0) as u32),
+            tex_px_size.1.max(quad_size.y.round().max(1.0) as u32),
             self.render_w,
             self.render_h,
             1.0,
@@ -3831,14 +3982,30 @@ const TEX_TEXEL_NAMES: [&str; 9] = [
     "g_Texture8Texel",
 ];
 
-fn clamp_render_size(w: u32, h: u32, max_h: u32) -> (u32, u32) {
-    if max_h >= 360 && h > max_h {
-        let scale = (max_h as f64) / (h as f64);
-        let nw = ((w as f64) * scale).round().max(1.0) as u32;
-        (nw, max_h)
+fn compute_master_fbo_size(
+    render_w: u32,
+    render_h: u32,
+    ortho_w: f32,
+    ortho_h: f32,
+    max_render_height: u32,
+) -> (u32, u32) {
+    let aspect = (ortho_w.max(1.0) as f64) / (ortho_h.max(1.0) as f64);
+    let cap_h = if max_render_height >= 360 {
+        render_h.max(1).min(max_render_height)
     } else {
-        (w.max(1), h.max(1))
+        render_h.max(1)
+    } as f64;
+    let cap_w = (max_render_height.max(render_h).max(360).saturating_mul(3)).min(4096) as f64;
+
+    let mut h = cap_h;
+    let mut w = h * aspect;
+    if w > cap_w {
+        let s = cap_w / w;
+        w = cap_w;
+        h *= s;
     }
+    let _ = render_w;
+    (w.round().max(1.0) as u32, h.round().max(1.0) as u32)
 }
 
 fn resolve_ortho_size(scene: &SceneData, rw: u32, rh: u32) -> (f32, f32) {
@@ -4630,10 +4797,72 @@ fn load_object_effects(
             eff_data.name.clone()
         };
 
+        // Auto-detect persistent feedback FBOs (e.g. `cursorripple`'s `_rt_EightBuffer1/2`):
+        // any declared effect FBO that is read BEFORE any earlier pass in this effect writes to it,
+        // or participates in a `swap` command, MUST persist across frames (never cleared or pooled!).
+        let mut fbo_specs = eff_data.fbos;
+        if !fbo_specs.is_empty() {
+            let declared: AHashSet<String> = fbo_specs.iter().map(|f| f.name.clone()).collect();
+            let mut written: AHashSet<String> = AHashSet::new();
+            let mut feedback_names: AHashSet<String> = AHashSet::new();
+
+            for pass in &compiled_passes {
+                if let Some(ref cmd) = pass.command {
+                    let cl = cmd.to_ascii_lowercase();
+                    if cl == "swap" {
+                        if let Some(ref s) = pass.source
+                            && declared.contains(s)
+                        {
+                            feedback_names.insert(s.clone());
+                        }
+                        if let Some(ref t) = pass.target
+                            && declared.contains(t)
+                        {
+                            feedback_names.insert(t.clone());
+                        }
+                    } else if cl == "copy" {
+                        if let Some(ref s) = pass.source
+                            && declared.contains(s)
+                            && !written.contains(s)
+                        {
+                            feedback_names.insert(s.clone());
+                        }
+                        if let Some(ref t) = pass.target
+                            && declared.contains(t)
+                        {
+                            written.insert(t.clone());
+                        }
+                    }
+                    continue;
+                }
+                for tb in &pass.textures {
+                    if let TexBinding::NamedFbo(n) = tb
+                        && declared.contains(n)
+                        && !written.contains(n)
+                    {
+                        feedback_names.insert(n.clone());
+                    }
+                }
+                if let Some(ref t) = pass.target
+                    && declared.contains(t)
+                {
+                    written.insert(t.clone());
+                }
+            }
+
+            if !feedback_names.is_empty() {
+                for spec in &mut fbo_specs {
+                    if feedback_names.contains(&spec.name) {
+                        spec.unique = true;
+                    }
+                }
+            }
+        }
+
         out.push(CompiledEffect {
             name,
             visible_default: eff.visible.resolve(props),
-            fbo_specs: eff_data.fbos,
+            fbo_specs,
             passes: compiled_passes,
             persistent_fbos: AHashMap::new(),
             uses_full_framebuffer: eff_uses_full_fb,
@@ -4835,6 +5064,7 @@ fn load_text_layer(
     program_cache: &mut ProgramCache,
     _fallback_quad: &Rc<GlProgram>,
     tobj: &TextObject,
+    layer_scale: Vec2,
     prefer_vaapi: bool,
     shader_errors: &mut u32,
     scene_uses_audio: &mut bool,
@@ -4848,6 +5078,7 @@ fn load_text_layer(
         &init_text,
         pointsize,
         tobj.size,
+        layer_scale,
         &tobj.horizontal_align,
         &tobj.vertical_align,
         tobj.padding,

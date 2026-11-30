@@ -4,7 +4,21 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 use wpe_formats::ParticleRenderer;
 
-use crate::sim::ParticleSystem;
+use crate::sim::{PARTICLE_FLAG_PERSPECTIVE, ParticleSystem};
+
+/// Focal distance used for perspective Z-foreshortening (`flags & PARTICLE_FLAG_PERSPECTIVE`).
+const PERSPECTIVE_FOCAL: f32 = 500.0;
+
+#[inline(always)]
+fn project_particle_pos_and_scale(p: Vec3, is_perspective: bool) -> (Vec3, f32) {
+    if is_perspective {
+        let z_clamped = p.z.max(-PERSPECTIVE_FOCAL * 0.85);
+        let persp = (PERSPECTIVE_FOCAL / (PERSPECTIVE_FOCAL + z_clamped)).clamp(0.05, 4.0);
+        (Vec3::new(p.x * persp, p.y * persp, 0.0), persp)
+    } else {
+        (p, 1.0)
+    }
+}
 
 /// Interleaved GPU vertex for Wallpaper Engine particle shaders.
 ///
@@ -44,6 +58,20 @@ pub fn build_geometry_culled(
     out_verts: &mut Vec<ParticleVertex>,
     out_indices: &mut Vec<u32>,
 ) {
+    build_geometry_with_scale(sys, sprite_frames, bounds, Vec2::ONE, out_verts, out_indices);
+}
+
+/// Build GPU vertex and index buffers with optional 2D frustum culling AND per-axis quad scale
+/// compensation (`quad_scale_comp`) so non-uniform layer scales spread emitter positions without
+/// stretching particle quads into ovals.
+pub fn build_geometry_with_scale(
+    sys: &ParticleSystem,
+    sprite_frames: Option<&[(f32, f32, f32, f32)]>,
+    bounds: Option<(Vec2, Vec2)>,
+    quad_scale_comp: Vec2,
+    out_verts: &mut Vec<ParticleVertex>,
+    out_indices: &mut Vec<u32>,
+) {
     out_verts.clear();
     out_indices.clear();
 
@@ -51,10 +79,19 @@ pub fn build_geometry_culled(
         return;
     }
 
+    let qcomp = if quad_scale_comp.is_finite()
+        && quad_scale_comp.x > 1e-4
+        && quad_scale_comp.y > 1e-4
+    {
+        quad_scale_comp
+    } else {
+        Vec2::ONE
+    };
+
     let renderer = sys.def.renderers.first();
     match renderer {
         Some(ParticleRenderer::Sprite { .. }) | Some(ParticleRenderer::Unknown { .. }) | None => {
-            build_sprites(sys, sprite_frames, bounds, out_verts, out_indices);
+            build_sprites(sys, sprite_frames, bounds, qcomp, out_verts, out_indices);
         }
         Some(ParticleRenderer::SpriteTrail {
             length,
@@ -65,6 +102,7 @@ pub fn build_geometry_culled(
                 sys,
                 sprite_frames,
                 bounds,
+                qcomp,
                 *length,
                 *minlength,
                 *maxlength,
@@ -120,6 +158,18 @@ impl ParticleSystem {
     ) {
         build_geometry_culled(self, sprite_frames, bounds, out_verts, out_indices);
     }
+
+    /// Build GPU vertex and index buffers with optional culling and non-uniform scale compensation.
+    pub fn build_geometry_with_scale(
+        &self,
+        sprite_frames: Option<&[(f32, f32, f32, f32)]>,
+        bounds: Option<(Vec2, Vec2)>,
+        quad_scale_comp: Vec2,
+        out_verts: &mut Vec<ParticleVertex>,
+        out_indices: &mut Vec<u32>,
+    ) {
+        build_geometry_with_scale(self, sprite_frames, bounds, quad_scale_comp, out_verts, out_indices);
+    }
 }
 
 /// Resolve `(u0, v0, u1, v1, blend_or_rot, frame_or_size)` for particle `i`.
@@ -160,6 +210,7 @@ fn build_sprites(
     sys: &ParticleSystem,
     sprite_frames: Option<&[(f32, f32, f32, f32)]>,
     bounds: Option<(Vec2, Vec2)>,
+    quad_scale_comp: Vec2,
     out_verts: &mut Vec<ParticleVertex>,
     out_indices: &mut Vec<u32>,
 ) {
@@ -167,6 +218,7 @@ fn build_sprites(
     out_verts.reserve(n * 4);
     out_indices.reserve(n * 6);
 
+    let is_perspective = (sys.def.flags & PARTICLE_FLAG_PERSPECTIVE) != 0;
     let pos = &sys.pos[..n];
     let vel = &sys.vel[..n];
     let rot = &sys.rot[..n];
@@ -181,24 +233,29 @@ fn build_sprites(
         if a <= 1e-4 || sz <= 1e-4 {
             continue;
         }
-        let p = pos[i];
-        let half = sz * 0.5;
+        let (p, persp) = project_particle_pos_and_scale(pos[i], is_perspective);
+        let eff_sz = sz * persp;
+        let half = eff_sz * 0.5;
+        let comp_x = quad_scale_comp.x;
+        let comp_y = quad_scale_comp.y;
 
         if let Some(b) = bounds {
-            let rad = half * SQRT_2;
-            if aabb_outside_2d(p.x - rad, p.y - rad, p.x + rad, p.y + rad, b) {
+            let rad_x = half * SQRT_2 * comp_x;
+            let rad_y = half * SQRT_2 * comp_y;
+            if aabb_outside_2d(p.x - rad_x, p.y - rad_y, p.x + rad_x, p.y + rad_y, b) {
                 continue;
             }
         }
 
         let angle = rot[i].z;
         let (sin_a, cos_a) = angle.sin_cos();
-        let rx = cos_a * half;
-        let ry = sin_a * half;
-        let ux = -sin_a * half;
-        let uy = cos_a * half;
+        let rx = cos_a * half * comp_x;
+        let ry = sin_a * half * comp_y;
+        let ux = -sin_a * half * comp_x;
+        let uy = cos_a * half * comp_y;
 
-        let (u0, v0, u1, v1, uv_z, uv_w) = resolve_sprite_uv(frame[i], angle, sz, sprite_frames);
+        let (u0, v0, u1, v1, uv_z, uv_w) =
+            resolve_sprite_uv(frame[i], angle, eff_sz, sprite_frames);
         let c = color[i];
         let col = [c.x, c.y, c.z, a];
         let v = vel[i];
@@ -239,6 +296,7 @@ fn build_sprite_trails(
     sys: &ParticleSystem,
     sprite_frames: Option<&[(f32, f32, f32, f32)]>,
     bounds: Option<(Vec2, Vec2)>,
+    quad_scale_comp: Vec2,
     length_scale: f32,
     min_length: f32,
     max_length: f32,
@@ -249,6 +307,7 @@ fn build_sprite_trails(
     out_verts.reserve(n * 4);
     out_indices.reserve(n * 6);
 
+    let is_perspective = (sys.def.flags & PARTICLE_FLAG_PERSPECTIVE) != 0;
     let len_scale = if length_scale.is_finite() {
         length_scale.max(0.0)
     } else {
@@ -279,9 +338,10 @@ fn build_sprite_trails(
         if a <= 1e-4 || sz <= 1e-4 {
             continue;
         }
-        let p = pos[i];
+        let (p, persp) = project_particle_pos_and_scale(pos[i], is_perspective);
+        let eff_sz = sz * persp;
         let v = vel[i];
-        let half_w = sz * 0.5;
+        let half_w = eff_sz * 0.5;
 
         let speed_2d = v.truncate().length();
         let (dx, dy) = if speed_2d > 1e-4 {
@@ -291,32 +351,34 @@ fn build_sprite_trails(
             (c, s)
         };
 
-        // Trail length scaled by particle speed, clamped to [max(min_l, sz), max(max_l, sz)].
-        let raw_len = (speed_2d * len_scale).max(sz);
-        let lo = min_l.max(sz);
-        let hi = max_l.max(lo);
+        // Trail length scaled by particle speed, clamped to [max(min_l, eff_sz), max(max_l, eff_sz)].
+        let raw_len = (speed_2d * len_scale * persp).max(eff_sz);
+        let lo = (min_l * persp).max(eff_sz);
+        let hi = (max_l * persp).max(lo);
         let trail_len = raw_len.clamp(lo, hi);
 
-        let head_x = p.x + dx * half_w;
-        let head_y = p.y + dy * half_w;
+        let head_x = p.x + dx * half_w * quad_scale_comp.x;
+        let head_y = p.y + dy * half_w * quad_scale_comp.y;
         let tail_x = head_x - dx * trail_len;
         let tail_y = head_y - dy * trail_len;
 
+        let px = -dy * half_w * quad_scale_comp.x;
+        let py = dx * half_w * quad_scale_comp.y;
+
         if let Some(b) = bounds {
-            let min_x = head_x.min(tail_x) - half_w;
-            let max_x = head_x.max(tail_x) + half_w;
-            let min_y = head_y.min(tail_y) - half_w;
-            let max_y = head_y.max(tail_y) + half_w;
+            let rx = px.abs();
+            let ry = py.abs();
+            let min_x = head_x.min(tail_x) - rx;
+            let max_x = head_x.max(tail_x) + rx;
+            let min_y = head_y.min(tail_y) - ry;
+            let max_y = head_y.max(tail_y) + ry;
             if aabb_outside_2d(min_x, min_y, max_x, max_y, b) {
                 continue;
             }
         }
 
-        let px = -dy * half_w;
-        let py = dx * half_w;
-
         let (u0, v0, u1, v1, uv_z, uv_w) =
-            resolve_sprite_uv(frame[i], rot[i].z, sz, sprite_frames);
+            resolve_sprite_uv(frame[i], rot[i].z, eff_sz, sprite_frames);
         let c = color[i];
         let col = [c.x, c.y, c.z, a];
         let extra = [v.x, v.y, v.z, trail_len];
@@ -486,6 +548,7 @@ fn build_rope_trails(
             sys,
             sprite_frames,
             bounds,
+            Vec2::ONE,
             length_hint,
             0.0,
             1000.0,

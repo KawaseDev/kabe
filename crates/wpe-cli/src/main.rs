@@ -7,15 +7,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use image::{ImageBuffer, Rgba};
 use khronos_egl as egl;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 use tracing_subscriber::EnvFilter;
 use wpe_core::{
     AssetResolver, ClampMode, CliArgs, MonitorBg, PerfConfig, ProjectInfo, PropertyType,
     ScalingMode, Vec2, WallpaperKind, default_assets_dir, default_workshop_dir,
 };
-use wpe_render::{EglContext, RenderOptions, RenderStats, SceneRenderer};
+use wpe_render::{CursorEventKind, EglContext, RenderOptions, RenderStats, SceneRenderer};
 use wpe_video::{DecodedFrame, VideoDecoder};
-use wpe_wayland::{HyprlandTracker, MonitorRequest, OutputSurfaceInfo, SurfaceMode, WaylandApp};
+use wpe_wayland::{
+    BTN_LEFT, HyprlandTracker, MonitorRequest, OutputSurfaceInfo, SurfaceMode, WaylandApp,
+    WaylandPointerEvent,
+};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1002,31 +1005,200 @@ fn is_monitor_visible(
     true
 }
 
+/// Map top-down normalized monitor UV `(u_mon, v_mon)` (`(0,0)` top-left, `(1,1)` bottom-right)
+/// into exact top-down normalized scene/master-FBO UV accounting for `SceneRenderer::blit_to_screen`
+/// aspect-ratio cropping/letterboxing (`ScalingMode::Fill` / `Default` / `Fit` / `Stretch`).
+///
+/// Matches Wallpaper Engine's `g_PointerPosition` convention (`(0,0)` top-left, `(1,1)` bottom-right)
+/// verified against `cursorripple_apply_force.vert` and `SceneRenderer::update_and_render`.
+fn map_monitor_uv_to_scene_uv(
+    u_mon: f32,
+    v_mon: f32,
+    mon_w: f32,
+    mon_h: f32,
+    scene_w: u32,
+    scene_h: u32,
+    scaling: ScalingMode,
+) -> Vec2 {
+    if !mon_w.is_finite() || !mon_h.is_finite() || mon_w <= 0.0 || mon_h <= 0.0 {
+        return Vec2::new(u_mon.clamp(0.0, 1.0), v_mon.clamp(0.0, 1.0));
+    }
+    let src_aspect = (scene_w.max(1) as f32) / (scene_h.max(1) as f32);
+    let dst_aspect = mon_w / mon_h;
+
+    let uv_scale = match scaling {
+        ScalingMode::Stretch => Vec2::ONE,
+        ScalingMode::Fit => {
+            if dst_aspect > src_aspect {
+                Vec2::new(dst_aspect / src_aspect, 1.0)
+            } else {
+                Vec2::new(1.0, src_aspect / dst_aspect)
+            }
+        }
+        ScalingMode::Fill | ScalingMode::Default => {
+            if dst_aspect > src_aspect {
+                Vec2::new(1.0, src_aspect / dst_aspect)
+            } else {
+                Vec2::new(dst_aspect / src_aspect, 1.0)
+            }
+        }
+    };
+
+    let u = ((u_mon - 0.5) * uv_scale.x + 0.5).clamp(0.0, 1.0);
+    let v = ((v_mon - 0.5) * uv_scale.y + 0.5).clamp(0.0, 1.0);
+    Vec2::new(u, v)
+}
+
+/// Map surface-local Wayland `wl_pointer` logical coordinates `(sx, sy)` on `output_idx`
+/// into exact scene-normalized UV `(0..1, 0..1)` if `output_idx` belongs to `targets`.
+fn map_surface_pointer_to_scene_uv(
+    output_idx: usize,
+    sx: f64,
+    sy: f64,
+    targets: &[MonitorTarget],
+    outputs: &[OutputSurfaceInfo],
+    scene_size: (u32, u32),
+) -> Option<Vec2> {
+    let target = targets.iter().find(|t| t.output_idx == output_idx)?;
+    let out = outputs.get(output_idx)?;
+    let w = out.width.max(1) as f32;
+    let h = out.height.max(1) as f32;
+    let u_mon = (sx as f32 / w).clamp(0.0, 1.0);
+    let v_mon = (sy as f32 / h).clamp(0.0, 1.0);
+    Some(map_monitor_uv_to_scene_uv(
+        u_mon,
+        v_mon,
+        w,
+        h,
+        scene_size.0,
+        scene_size.1,
+        target.scaling,
+    ))
+}
+
+fn monitor_logical_rect(info: &OutputSurfaceInfo, hypr: &HyprlandTracker) -> (f32, f32, f32, f32) {
+    if let Some(mon) = hypr.monitor_state(&info.name) {
+        let (lw, lh) = mon.logical_size();
+        if lw > 0.0 && lh > 0.0 {
+            return (mon.x as f32, mon.y as f32, lw, lh);
+        }
+    }
+    (
+        info.x as f32,
+        info.y as f32,
+        info.width.max(1) as f32,
+        info.height.max(1) as f32,
+    )
+}
+
 fn compute_normalized_pointer(
+    hovered: Option<(usize, f64, f64)>,
     cursor: (f32, f32),
+    targets: &[MonitorTarget],
     visible_indices: &[usize],
     outputs: &[OutputSurfaceInfo],
+    hypr: &HyprlandTracker,
+    scene_size: (u32, u32),
 ) -> Vec2 {
-    // Prefer the visible monitor containing the cursor; fallback to the first visible monitor.
-    let mut chosen = visible_indices.first().copied();
-    for &idx in visible_indices {
-        if let Some(m) = outputs.get(idx) {
-            let x0 = m.x as f32;
-            let y0 = m.y as f32;
-            let x1 = x0 + m.width as f32;
-            let y1 = y0 + m.height as f32;
-            if cursor.0 >= x0 && cursor.0 <= x1 && cursor.1 >= y0 && cursor.1 <= y1 {
-                chosen = Some(idx);
-                break;
+    // 1. Prefer native `wl_pointer` surface-local coordinates when hovering one of our visible surfaces.
+    if let Some((hovered_idx, sx, sy)) = hovered {
+        if visible_indices.contains(&hovered_idx) {
+            if let Some(uv) = map_surface_pointer_to_scene_uv(
+                hovered_idx,
+                sx,
+                sy,
+                targets,
+                outputs,
+                scene_size,
+            ) {
+                return uv;
             }
         }
     }
 
-    if let Some(idx) = chosen {
+    // 2. Check visible monitors belonging to this wallpaper instance (strict half-open first, then inclusive).
+    let find_in_visible = |inclusive: bool| -> Option<(usize, f32, f32, f32, f32)> {
+        for &idx in visible_indices {
+            let Some(m) = outputs.get(idx) else {
+                continue;
+            };
+            let (x0, y0, mw, mh) = monitor_logical_rect(m, hypr);
+            let inside = if inclusive {
+                cursor.0 >= x0 && cursor.0 <= x0 + mw && cursor.1 >= y0 && cursor.1 <= y0 + mh
+            } else {
+                cursor.0 >= x0 && cursor.0 < x0 + mw && cursor.1 >= y0 && cursor.1 < y0 + mh
+            };
+            if inside {
+                return Some((idx, x0, y0, mw, mh));
+            }
+        }
+        None
+    };
+
+    if let Some((idx, x0, y0, mw, mh)) = find_in_visible(false).or_else(|| find_in_visible(true)) {
+        let scaling = targets
+            .iter()
+            .find(|t| t.output_idx == idx)
+            .map(|t| t.scaling)
+            .unwrap_or(ScalingMode::Fill);
+        let (u_mon, v_mon) = HyprlandTracker::normalized_cursor_for_rect_f32(cursor, x0, y0, mw, mh);
+        return map_monitor_uv_to_scene_uv(u_mon, v_mon, mw, mh, scene_size.0, scene_size.1, scaling);
+    }
+
+    let fallback_scaling = visible_indices
+        .first()
+        .and_then(|&idx| targets.iter().find(|t| t.output_idx == idx))
+        .map(|t| t.scaling)
+        .unwrap_or(ScalingMode::Fill);
+
+    // 3. Otherwise, find whichever compositor monitor contains `cursor` so multi-monitor setups
+    //    never distort against total virtual desktop bounds.
+    if let Some(mon) = hypr.monitor_at_cursor(cursor) {
+        let (lw, lh) = mon.logical_size();
+        let (u_mon, v_mon) = mon.normalized_cursor(cursor);
+        return map_monitor_uv_to_scene_uv(
+            u_mon,
+            v_mon,
+            lw,
+            lh,
+            scene_size.0,
+            scene_size.1,
+            fallback_scaling,
+        );
+    }
+
+    for m in outputs {
+        let (x0, y0, mw, mh) = monitor_logical_rect(m, hypr);
+        if cursor.0 >= x0 && cursor.0 <= x0 + mw && cursor.1 >= y0 && cursor.1 <= y0 + mh {
+            let (u_mon, v_mon) =
+                HyprlandTracker::normalized_cursor_for_rect_f32(cursor, x0, y0, mw, mh);
+            return map_monitor_uv_to_scene_uv(
+                u_mon,
+                v_mon,
+                mw,
+                mh,
+                scene_size.0,
+                scene_size.1,
+                fallback_scaling,
+            );
+        }
+    }
+
+    // 4. Final fallback: clamp against the first visible monitor's rect.
+    if let Some(&idx) = visible_indices.first() {
         if let Some(m) = outputs.get(idx) {
-            let (u, v) =
-                HyprlandTracker::normalized_cursor_for_rect(cursor, m.x, m.y, m.width, m.height);
-            return Vec2::new(u, v);
+            let (x0, y0, mw, mh) = monitor_logical_rect(m, hypr);
+            let (u_mon, v_mon) =
+                HyprlandTracker::normalized_cursor_for_rect_f32(cursor, x0, y0, mw, mh);
+            return map_monitor_uv_to_scene_uv(
+                u_mon,
+                v_mon,
+                mw,
+                mh,
+                scene_size.0,
+                scene_size.1,
+                fallback_scaling,
+            );
         }
     }
     Vec2::splat(0.5)
@@ -1111,7 +1283,25 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
         match project.kind {
             WallpaperKind::Video => {
                 let video_path = resolve_video_path(&project)?;
-                let decoder = VideoDecoder::open_file(&video_path, true)?;
+                let mut decoder = VideoDecoder::open_file(&video_path, true)?;
+                // Cap VA-API VPP output to the largest monitor displaying this video
+                // (never push 4K DMABUFs to 1440p/1080p monitors!).
+                let (mut cap_w, mut cap_h) = (0u32, 0u32);
+                for t in &targets {
+                    if let Some(o) = wayland.outputs().get(t.output_idx) {
+                        cap_w = cap_w.max(o.physical_width);
+                        cap_h = cap_h.max(o.physical_height);
+                    }
+                }
+                if cap_w > 0 && cap_h > 0 {
+                    let max_h = cap_h.min(args.perf.max_render_height);
+                    let max_w = if max_h < cap_h {
+                        ((cap_w as f64) * (max_h as f64 / cap_h as f64)).round() as u32
+                    } else {
+                        cap_w
+                    };
+                    decoder.set_max_output_size(max_w, max_h);
+                }
                 let vinfo = decoder.info();
                 let video_fps = if vinfo.fps.is_finite() && vinfo.fps > 0.5 {
                     vinfo.fps.min(240.0)
@@ -1237,6 +1427,9 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
     let mut visible_indices: Vec<usize> = Vec::with_capacity(outputs_snapshot.len());
     let mut ready_targets: Vec<usize> = Vec::with_capacity(outputs_snapshot.len());
 
+    let mut left_button_down = false;
+    let mut press_uv: Option<Vec2> = None;
+
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         if let Err(err) = wayland.dispatch_pending() {
             warn!(error = %err, "Wayland dispatch error; exiting");
@@ -1246,6 +1439,10 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
             info!("Wayland layer surface closed by compositor; shutting down");
             break;
         }
+
+        // Drain native `wl_pointer` events (hover/motion/button click & drag on bare desktop).
+        let pointer_events = wayland.drain_pointer_events();
+        let hovered_pointer = wayland.hovered_pointer();
 
         let tick_now = Instant::now();
         let mut any_scene_visible = false;
@@ -1272,12 +1469,134 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
             }
         }
 
-        // Poll cursor once per tick (rate-limited to 30Hz inside HyprlandTracker) ONLY if a scene is visible.
-        let cursor_pos = if any_scene_visible && !args.disable_mouse {
-            hypr.poll_cursor_pos()
-        } else {
-            (0.0, 0.0)
-        };
+        // Route native desktop `wl_pointer` events into owning scene instances
+        // (enables dragging Pixels/MiSide windows and clicking interactive widgets).
+        if !args.disable_mouse && !pointer_events.is_empty() {
+            let outputs: Vec<OutputSurfaceInfo> = wayland.outputs().to_vec();
+            for ev in &pointer_events {
+                let ev_output = match *ev {
+                    WaylandPointerEvent::Enter { output_idx, .. }
+                    | WaylandPointerEvent::Leave { output_idx }
+                    | WaylandPointerEvent::Motion { output_idx, .. }
+                    | WaylandPointerEvent::Button { output_idx, .. } => output_idx,
+                };
+                if let WaylandPointerEvent::Button { button, pressed, .. } = *ev {
+                    if button == BTN_LEFT {
+                        left_button_down = pressed;
+                    }
+                } else if matches!(*ev, WaylandPointerEvent::Leave { .. }) {
+                    left_button_down = false;
+                    press_uv = None;
+                }
+                for inst in &mut instances {
+                    if let WallpaperRuntime::Scene(ref mut scene) = inst.runtime {
+                        let scene_size = scene.renderer.render_size();
+                        let (ortho_w, ortho_h) = scene.renderer.ortho_size();
+                        let to_world = |uv: Vec2| Vec2::new(uv.x * ortho_w, (1.0 - uv.y) * ortho_h);
+                        match *ev {
+                            WaylandPointerEvent::Enter { x, y, .. } => {
+                                if let Some(uv) = map_surface_pointer_to_scene_uv(
+                                    ev_output,
+                                    x,
+                                    y,
+                                    &inst.targets,
+                                    &outputs,
+                                    scene_size,
+                                ) {
+                                    scene.renderer.set_pointer_state(uv, left_button_down);
+                                    scene
+                                        .renderer
+                                        .dispatch_cursor_event(CursorEventKind::Enter, to_world(uv));
+                                    trace!(id = %inst.project.id, output_idx = ev_output, u = uv.x, v = uv.y, "pointer enter");
+                                }
+                            }
+                            WaylandPointerEvent::Leave { .. } => {
+                                if inst.targets.iter().any(|t| t.output_idx == ev_output) {
+                                    scene
+                                        .renderer
+                                        .dispatch_cursor_event(CursorEventKind::Leave, Vec2::ZERO);
+                                    trace!(id = %inst.project.id, output_idx = ev_output, "pointer leave");
+                                }
+                            }
+                            WaylandPointerEvent::Motion { x, y, .. } => {
+                                if let Some(uv) = map_surface_pointer_to_scene_uv(
+                                    ev_output,
+                                    x,
+                                    y,
+                                    &inst.targets,
+                                    &outputs,
+                                    scene_size,
+                                ) {
+                                    scene.renderer.set_pointer_state(uv, left_button_down);
+                                    scene
+                                        .renderer
+                                        .dispatch_cursor_event(CursorEventKind::Move, to_world(uv));
+                                    trace!(id = %inst.project.id, output_idx = ev_output, u = uv.x, v = uv.y, "pointer motion");
+                                }
+                            }
+                            WaylandPointerEvent::Button {
+                                button,
+                                pressed,
+                                x,
+                                y,
+                                ..
+                            } => {
+                                if button == BTN_LEFT {
+                                    if let Some(uv) = map_surface_pointer_to_scene_uv(
+                                        ev_output,
+                                        x,
+                                        y,
+                                        &inst.targets,
+                                        &outputs,
+                                        scene_size,
+                                    ) {
+                                        let wp = to_world(uv);
+                                        scene.renderer.set_pointer_state(uv, pressed);
+                                        if pressed {
+                                            press_uv = Some(uv);
+                                            scene
+                                                .renderer
+                                                .dispatch_cursor_event(CursorEventKind::Down, wp);
+                                        } else {
+                                            scene
+                                                .renderer
+                                                .dispatch_cursor_event(CursorEventKind::Up, wp);
+                                            if press_uv
+                                                .map(|p| (p - uv).length() < 0.02)
+                                                .unwrap_or(true)
+                                            {
+                                                scene
+                                                    .renderer
+                                                    .dispatch_cursor_event(CursorEventKind::Click, wp);
+                                            }
+                                            press_uv = None;
+                                        }
+                                        trace!(
+                                            id = %inst.project.id,
+                                            output_idx = ev_output,
+                                            button,
+                                            pressed,
+                                            u = uv.x,
+                                            v = uv.y,
+                                            "pointer button"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Poll Hyprland cursor once per tick (rate-limited to 30Hz) when a scene is visible
+        // and not exclusively driven by native `wl_pointer` hover.
+        let cursor_pos =
+            if any_scene_visible && !args.disable_mouse && (hovered_pointer.is_none() || instances.len() > 1) {
+                hypr.poll_cursor_pos()
+            } else {
+                hypr.cursor_pos()
+            };
 
         let mut earliest_deadline = tick_now + paused_poll_interval;
 
@@ -1456,7 +1775,15 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
                     let ptr_norm = if args.disable_mouse {
                         Vec2::splat(0.5)
                     } else {
-                        compute_normalized_pointer(cursor_pos, &visible_indices, wayland.outputs())
+                        compute_normalized_pointer(
+                            hovered_pointer,
+                            cursor_pos,
+                            &inst.targets,
+                            &visible_indices,
+                            wayland.outputs(),
+                            &hypr,
+                            scene.renderer.render_size(),
+                        )
                     };
 
                     // Render ONCE into the scene's master FBO (surfaceless).
@@ -1725,6 +2052,197 @@ mod tests {
             entry.details.contains("dmabuf=sw-fallback") || entry.details.contains("dmabuf=true("),
             "unexpected dmabuf status in details: {}",
             entry.details
+        );
+    }
+
+    #[test]
+    fn monitor_uv_to_scene_uv_accounts_for_fill_and_fit_cropping() {
+        // Same aspect (16:9 -> 16:9): exact identity across all modes
+        for mode in [
+            ScalingMode::Fill,
+            ScalingMode::Default,
+            ScalingMode::Fit,
+            ScalingMode::Stretch,
+        ] {
+            let p = map_monitor_uv_to_scene_uv(0.25, 0.75, 2560.0, 1440.0, 1920, 1080, mode);
+            assert!((p.x - 0.25).abs() < 1e-5 && (p.y - 0.75).abs() < 1e-5);
+        }
+
+        // Ultrawide scene (3440x1440) Fill-cropped onto 16:9 monitor (2560x1440):
+        // left & right margins of scene are cropped off (uv_scale.x = 2560 / 3440).
+        let scale_x = 2560.0_f32 / 3440.0_f32;
+        let left_edge = map_monitor_uv_to_scene_uv(
+            0.0,
+            0.0,
+            2560.0,
+            1440.0,
+            3440,
+            1440,
+            ScalingMode::Fill,
+        );
+        let expected_left_x = 0.5 - 0.5 * scale_x;
+        assert!(
+            (left_edge.x - expected_left_x).abs() < 1e-5 && left_edge.y.abs() < 1e-5,
+            "left_edge={left_edge:?}, expected_x={expected_left_x}"
+        );
+        let center = map_monitor_uv_to_scene_uv(
+            0.5,
+            0.5,
+            2560.0,
+            1440.0,
+            3440,
+            1440,
+            ScalingMode::Fill,
+        );
+        assert!((center.x - 0.5).abs() < 1e-5 && (center.y - 0.5).abs() < 1e-5);
+
+        // 4:3 scene (1600x1200) Fill-cropped onto 16:9 monitor (2560x1440):
+        // top & bottom of scene are cropped off (uv_scale.y = (4/3) / (16/9) = 0.75).
+        let top_edge = map_monitor_uv_to_scene_uv(
+            0.5,
+            0.0,
+            2560.0,
+            1440.0,
+            1600,
+            1200,
+            ScalingMode::Fill,
+        );
+        assert!(
+            (top_edge.x - 0.5).abs() < 1e-5 && (top_edge.y - 0.125).abs() < 1e-5,
+            "top_edge={top_edge:?}"
+        );
+
+        // 4:3 scene Fit-pillarboxed onto 16:9 monitor: image starts at u_mon=0.125, ends at 0.875.
+        let fit_left = map_monitor_uv_to_scene_uv(
+            0.125,
+            0.5,
+            2560.0,
+            1440.0,
+            1600,
+            1200,
+            ScalingMode::Fit,
+        );
+        assert!(
+            fit_left.x.abs() < 1e-5 && (fit_left.y - 0.5).abs() < 1e-5,
+            "fit_left={fit_left:?}"
+        );
+    }
+
+    #[test]
+    fn compute_normalized_pointer_prefers_hovered_and_maps_multimonitor_rects() {
+        let outputs = vec![
+            OutputSurfaceInfo {
+                name: "DP-2".into(),
+                width: 2560,
+                height: 1440,
+                physical_width: 2560,
+                physical_height: 1440,
+                x: 0,
+                y: 0,
+                scale: 1,
+                mode: SurfaceMode::EglScene,
+                scaling: ScalingMode::Fill,
+                egl_window_ptr: None,
+                configured: true,
+                frame_ready: true,
+                dpms_on: true,
+                closed: false,
+            },
+            OutputSurfaceInfo {
+                name: "HDMI-A-2".into(),
+                width: 1920,
+                height: 1080,
+                physical_width: 1920,
+                physical_height: 1080,
+                x: 2560,
+                y: 0,
+                scale: 1,
+                mode: SurfaceMode::EglScene,
+                scaling: ScalingMode::Fill,
+                egl_window_ptr: None,
+                configured: true,
+                frame_ready: true,
+                dpms_on: true,
+                closed: false,
+            },
+        ];
+        let targets = vec![
+            MonitorTarget {
+                output_idx: 0,
+                output_name: "DP-2".into(),
+                scaling: ScalingMode::Fill,
+                clamp: ClampMode::Clamp,
+                egl_surface: None,
+            },
+            MonitorTarget {
+                output_idx: 1,
+                output_name: "HDMI-A-2".into(),
+                scaling: ScalingMode::Fill,
+                clamp: ClampMode::Clamp,
+                egl_surface: None,
+            },
+        ];
+        let hypr = HyprlandTracker::connect(false);
+        let visible = [0usize, 1usize];
+
+        // 1. Native wl_pointer hover on HDMI-A-2 (output_idx=1) takes precedence over stale global cursor.
+        let p_hovered = compute_normalized_pointer(
+            Some((1, 960.0, 270.0)),
+            (100.0, 100.0),
+            &targets,
+            &visible,
+            &outputs,
+            &hypr,
+            (1920, 1080),
+        );
+        assert!(
+            (p_hovered.x - 0.5).abs() < 1e-5 && (p_hovered.y - 0.25).abs() < 1e-5,
+            "hovered HDMI-A-2 expected (0.5, 0.25), got {p_hovered:?}"
+        );
+
+        // 2. Fallback to global cursorpos on DP-2 (0..2560, 0..1440)
+        let p_dp2 = compute_normalized_pointer(
+            None,
+            (640.0, 360.0),
+            &targets,
+            &visible,
+            &outputs,
+            &hypr,
+            (2560, 1440),
+        );
+        assert!(
+            (p_dp2.x - 0.25).abs() < 1e-5 && (p_dp2.y - 0.25).abs() < 1e-5,
+            "DP-2 expected (0.25, 0.25), got {p_dp2:?}"
+        );
+
+        // 3. Fallback to global cursorpos on HDMI-A-2 (2560..4480, 0..1080)
+        let p_hdmi = compute_normalized_pointer(
+            None,
+            (2560.0 + 960.0, 540.0),
+            &targets,
+            &visible,
+            &outputs,
+            &hypr,
+            (2560, 1440),
+        );
+        assert!(
+            (p_hdmi.x - 0.5).abs() < 1e-5 && (p_hdmi.y - 0.5).abs() < 1e-5,
+            "HDMI-A-2 expected (0.5, 0.5), got {p_hdmi:?}"
+        );
+
+        // 4. Shared edge x=2560.0 resolves to left edge of HDMI-A-2 (u=0.0), NOT right edge of DP-2 (u=1.0).
+        let p_edge = compute_normalized_pointer(
+            None,
+            (2560.0, 540.0),
+            &targets,
+            &visible,
+            &outputs,
+            &hypr,
+            (2560, 1440),
+        );
+        assert!(
+            p_edge.x.abs() < 1e-5 && (p_edge.y - 0.5).abs() < 1e-5,
+            "shared edge expected (0.0, 0.5), got {p_edge:?}"
         );
     }
 }

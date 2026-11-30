@@ -68,6 +68,44 @@ mod tests {
     }
 
     #[test]
+    fn decode_4k60_h264_vaapi_vpp_downscale_to_1440p() {
+        let path = workshop_path("2720544275/Midnight_HeavySnow.mp4");
+        assert!(path.exists(), "missing test video: {}", path.display());
+
+        let mut dec = VideoDecoder::open_file(&path, true).expect("open H.264 4K60 video");
+        let info = dec.info();
+        assert_eq!(info.width, 3840);
+        assert_eq!(info.height, 2160);
+        assert!(info.hw_accel, "expected VA-API hardware decode to be active");
+
+        dec.set_max_output_size(2560, 1440);
+
+        let frame = dec
+            .next_frame_dmabuf()
+            .expect("decode downscaled DMABUF frame");
+        match frame {
+            DecodedFrame::DmaBuf(dmabuf) => {
+                assert_eq!(dmabuf.width, 2560);
+                assert_eq!(dmabuf.height, 1440);
+                assert_eq!(dmabuf.fourcc_str(), "XR24");
+                assert!(!dmabuf.fds.is_empty());
+                assert!(!dmabuf.planes.is_empty());
+                eprintln!(
+                    "VPP downscaled DMABUF frame: {}x{} fourcc={} fds={} planes={:?}",
+                    dmabuf.width,
+                    dmabuf.height,
+                    dmabuf.fourcc_str(),
+                    dmabuf.fds.len(),
+                    dmabuf.planes
+                );
+            }
+            DecodedFrame::Rgba { .. } => {
+                panic!("expected zero-copy DecodedFrame::DmaBuf, got CPU Rgba");
+            }
+        }
+    }
+
+    #[test]
     fn decode_4k60_hevc_vaapi_dmabuf() {
         let dir = workshop_path("3839308585");
         let mp4 = std::fs::read_dir(&dir)

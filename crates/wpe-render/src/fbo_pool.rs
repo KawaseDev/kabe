@@ -222,7 +222,7 @@ pub fn compute_effect_fbo_size(
     let perf_s = if perf_effect_scale.is_finite() {
         perf_effect_scale.clamp(0.25, 1.0)
     } else {
-        0.75
+        1.0
     };
 
     let scale_mult = if is_blur_or_bloom {

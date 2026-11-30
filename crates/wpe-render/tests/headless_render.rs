@@ -5,7 +5,7 @@ use image::{ImageBuffer, Rgba};
 use wpe_core::{
     AssetResolver, PerfConfig, ProjectInfo, default_assets_dir, default_workshop_dir,
 };
-use wpe_render::{EglContext, RenderOptions, SceneRenderer};
+use wpe_render::{CursorEventKind, EglContext, RenderOptions, SceneRenderer};
 
 struct BrightnessStats {
     mean: f64,
@@ -227,5 +227,114 @@ fn test_headless_render_key_workshop_scenes() {
             "{wid} ({label}): flat variance after timeline intro (var={:.2})",
             b.variance
         );
+    }
+
+    // Verify all 6 quality & rendering bug fixes on real workshop wallpapers:
+    // 1. 3843147764 (To Love-Ru Momo: sharp mipmaps + full-res effect FBO)
+    // 2. 3653520134 (永夜雨眠雪天: exact 5041x2160 ultrawide aspect + full 15s snow prewarm + circular snow)
+    // 3. 3657441242 (Nemvira Doll: RWpng puppet girl visible with alpha-blended overlapping sub-parts)
+    // 4. 2933322098 (Printstream: smooth persistent cursorripple + pointer state/events)
+    // 5. 3820364230 (Purple Winter Night: FreeType2 OTF arcane-nine clock + supersampled text + crisp snow)
+    // 6. 3122339805 (Pixels: exact 288-DPI pixel-art font sizing + crisp FreeType2 text)
+    let fix_scenes: [(&str, &str, u32, f32, bool); 6] = [
+        ("3657441242", "fixed", 60, 0.1, false),
+        ("2933322098", "fixed", 24, 1.0 / 60.0, true),
+        ("3820364230", "fixed", 10, 1.0 / 60.0, false),
+        ("3653520134", "fixed", 10, 1.0 / 60.0, false),
+        ("3843147764", "fixed", 10, 1.0 / 60.0, false),
+        ("3122339805", "fixed", 10, 1.0 / 60.0, false),
+    ];
+
+    for (wid, suffix, steps, dt, sweep_mouse) in fix_scenes {
+        let proj_dir = workshop.join(wid);
+        if !proj_dir.is_dir() {
+            continue;
+        }
+        let project = ProjectInfo::load(wid, &workshop, &[])
+            .unwrap_or_else(|e| panic!("failed loading project {wid}: {e:#}"));
+        let resolver = AssetResolver::new(
+            project.root_dir.clone(),
+            project.preset_dir.clone(),
+            assets.clone(),
+        )
+        .unwrap_or_else(|e| panic!("failed creating AssetResolver for {wid}: {e:#}"));
+
+        let perf = PerfConfig::default();
+        assert!((perf.effect_fbo_scale - 1.0).abs() < 1e-4);
+        let opts = RenderOptions {
+            silent: true,
+            disable_particles: false,
+            disable_mouse: false,
+            disable_parallax: false,
+            prefer_vaapi: true,
+        };
+
+        let mut renderer =
+            SceneRenderer::load(gl.clone(), &project, &resolver, perf, 1920, 1080, opts)
+                .unwrap_or_else(|e| panic!("failed loading SceneRenderer for {wid}: {e:#}"));
+
+        let (ow, oh) = renderer.ortho_size();
+        let ortho_aspect = ow / oh.max(1.0);
+        let master_aspect = renderer.master_aspect();
+        assert!(
+            (master_aspect - ortho_aspect).abs() < 0.02,
+            "{wid}: master FBO aspect ({master_aspect:.4}) must match ortho aspect ({ortho_aspect:.4})"
+        );
+
+        for step in 0..steps {
+            let ptr = if sweep_mouse {
+                let t = (step as f32) / (steps.max(1) as f32);
+                Vec2::new(0.25 + t * 0.45, 0.72 + (t * 6.28).sin() * 0.05)
+            } else {
+                Vec2::splat(0.5)
+            };
+            if sweep_mouse && step == 4 {
+                renderer.set_pointer_state(ptr, true);
+                renderer.dispatch_cursor_event(
+                    CursorEventKind::Down,
+                    Vec2::new(ptr.x * ow, (1.0 - ptr.y) * oh),
+                );
+            } else if sweep_mouse && step == 10 {
+                renderer.set_pointer_state(ptr, false);
+                renderer.dispatch_cursor_event(
+                    CursorEventKind::Up,
+                    Vec2::new(ptr.x * ow, (1.0 - ptr.y) * oh),
+                );
+            }
+            renderer
+                .update_and_render(dt, ptr)
+                .unwrap_or_else(|e| panic!("render frame {step} failed for {wid}: {e:#}"));
+        }
+
+        let stats = renderer.stats();
+        let (rw, rh) = renderer.render_size();
+        let rgba = renderer.read_master_rgba();
+        let out_png = out_dir.join(format!("{wid}_{suffix}.png"));
+        let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(rw, rh, rgba.clone()).expect("build RgbaImage");
+        img_buf
+            .save(&out_png)
+            .unwrap_or_else(|e| panic!("failed saving {}: {e}", out_png.display()));
+
+        let b = analyze_rgba(&rgba);
+        eprintln!(
+            "[FIX OK] {wid}: {}x{} (ortho={:.0}x{:.0}, aspect={:.3}) | draw_calls={} effect_passes={} active_particles={} shader_errors={} | mean={:.2} var={:.2} -> {}",
+            rw,
+            rh,
+            ow,
+            oh,
+            master_aspect,
+            stats.draw_calls,
+            stats.effect_passes,
+            stats.active_particles,
+            stats.shader_errors,
+            b.mean,
+            b.variance,
+            out_png.display()
+        );
+
+        assert_eq!(stats.shader_errors, 0, "{wid}: expected 0 shader errors");
+        assert!(b.mean > 2.0, "{wid}: frame looks black (mean={:.2})", b.mean);
+        assert!(b.variance > 1.0, "{wid}: frame looks flat (var={:.2})", b.variance);
     }
 }

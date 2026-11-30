@@ -10,8 +10,10 @@ use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::{self, WlOutput};
+use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
@@ -48,6 +50,36 @@ use crate::dmabuf::{
 };
 
 const MAX_INFLIGHT_DMABUF_PER_SURFACE: usize = 8;
+
+/// Linux evdev button codes delivered in [`WaylandPointerEvent::Button`].
+pub const BTN_LEFT: u32 = 0x110;
+pub const BTN_RIGHT: u32 = 0x111;
+pub const BTN_MIDDLE: u32 = 0x112;
+
+/// Native Wayland `wl_pointer` event delivered on one of our layer-shell surfaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaylandPointerEvent {
+    Enter {
+        output_idx: usize,
+        x: f64,
+        y: f64,
+    },
+    Leave {
+        output_idx: usize,
+    },
+    Motion {
+        output_idx: usize,
+        x: f64,
+        y: f64,
+    },
+    Button {
+        output_idx: usize,
+        button: u32,
+        pressed: bool,
+        x: f64,
+        y: f64,
+    },
+}
 
 /// Presentation mode for a monitor's layer-shell surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +155,28 @@ pub struct DiscoveredGlobals {
     pub has_viewporter: bool,
     pub has_xdg_output: bool,
     pub has_output_power: bool,
+    pub has_seat: bool,
+    pub seat_version: u32,
+    pub has_pointer: bool,
     pub outputs: Vec<DiscoveredOutput>,
+}
+
+struct BoundSeat {
+    seat: WlSeat,
+    pointer: Option<WlPointer>,
+}
+
+impl Drop for BoundSeat {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.pointer.take() {
+            if ptr.version() >= 3 {
+                ptr.release();
+            }
+        }
+        if self.seat.version() >= 5 {
+            self.seat.release();
+        }
+    }
 }
 
 struct BoundOutput {
@@ -212,6 +265,10 @@ struct WaylandState {
     viewporter: Option<WpViewporter>,
     xdg_output_mgr: Option<ZxdgOutputManagerV1>,
     output_power_mgr: Option<ZwlrOutputPowerManagerV1>,
+    seats: AHashMap<u32, BoundSeat>,
+    seat_version: u32,
+    pointer_events: Vec<WaylandPointerEvent>,
+    hovered_pointer: Option<(usize, f64, f64)>,
     bound_outputs: AHashMap<u32, BoundOutput>,
     bound_output_order: Vec<u32>,
     surfaces: Vec<OutputSurface>,
@@ -235,10 +292,21 @@ impl WaylandState {
             viewporter: None,
             xdg_output_mgr: None,
             output_power_mgr: None,
+            seats: AHashMap::new(),
+            seat_version: 0,
+            pointer_events: Vec::new(),
+            hovered_pointer: None,
             bound_outputs: AHashMap::new(),
             bound_output_order: Vec::new(),
             surfaces: Vec::new(),
         }
+    }
+
+    fn find_surface_index(&self, surface: &WlSurface) -> Option<usize> {
+        let target_id = surface.id();
+        self.surfaces
+            .iter()
+            .position(|s| s.wl_surface.id() == target_id)
     }
 
     fn bind_output_extensions(&mut self, qh: &QueueHandle<Self>) {
@@ -364,6 +432,9 @@ pub fn discover_wayland_globals() -> Result<DiscoveredGlobals> {
         has_viewporter: state.viewporter.is_some(),
         has_xdg_output: state.xdg_output_mgr.is_some(),
         has_output_power: state.output_power_mgr.is_some(),
+        has_seat: !state.seats.is_empty(),
+        seat_version: state.seat_version,
+        has_pointer: state.seats.values().any(|s| s.pointer.is_some()),
         outputs,
     })
 }
@@ -522,10 +593,19 @@ impl WaylandApp {
 
             let wl_surface = compositor.create_surface(&qh, output_idx);
 
-            // Empty input region so pointer/touch clicks ALWAYS pass through to desktop & windows.
-            let empty_region = compositor.create_region(&qh, ());
-            wl_surface.set_input_region(Some(&empty_region));
-            empty_region.destroy();
+            // Keep an empty input region ONLY for Top / Overlay layers (e.g. test overlays) so
+            // they never block clicks on desktop windows. On Background (and Bottom) layers,
+            // normal windows sit above and ALWAYS intercept clicks first; leaving the default
+            // full-surface input region lets bare-desktop hovers, clicks, and drags arrive
+            // natively via `wl_pointer`!
+            if matches!(
+                layer,
+                zwlr_layer_shell_v1::Layer::Top | zwlr_layer_shell_v1::Layer::Overlay
+            ) {
+                let empty_region = compositor.create_region(&qh, ());
+                wl_surface.set_input_region(Some(&empty_region));
+                empty_region.destroy();
+            }
 
             // For EglScene surfaces, apply buffer scale so EGL renders at native HiDPI pixels.
             // For DirectVideo surfaces, keep buffer_scale = 1 so wp_viewport source coordinates
@@ -658,6 +738,22 @@ impl WaylandApp {
     /// Returns `true` if any layer surface was closed by the compositor.
     pub fn any_closed(&self) -> bool {
         self.state.surfaces.iter().any(|s| s.closed)
+    }
+
+    /// Returns `true` if at least one bound `wl_seat` currently has an active `wl_pointer`.
+    pub fn has_pointer(&self) -> bool {
+        self.state.seats.values().any(|s| s.pointer.is_some())
+    }
+
+    /// Drain all `wl_pointer` events accumulated since the last call.
+    pub fn drain_pointer_events(&mut self) -> Vec<WaylandPointerEvent> {
+        std::mem::take(&mut self.state.pointer_events)
+    }
+
+    /// Active desktop surface under the pointer `(output_idx, surface_x, surface_y)` in
+    /// surface-local logical coordinates, if the pointer is currently over one of our surfaces.
+    pub fn hovered_pointer(&self) -> Option<(usize, f64, f64)> {
+        self.state.hovered_pointer
     }
 
     /// Present a zero-copy VA-API [`DmaBufFrame`] directly to `output_idx` using
@@ -1042,6 +1138,18 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wl_shm" => {
                     state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(1), qh, ()));
                 }
+                "wl_seat" => {
+                    let v = version.clamp(1, 9);
+                    let seat = registry.bind::<WlSeat, _, _>(name, v, qh, name);
+                    state.seat_version = state.seat_version.max(v);
+                    state.seats.insert(
+                        name,
+                        BoundSeat {
+                            seat,
+                            pointer: None,
+                        },
+                    );
+                }
                 "wl_output" => {
                     let v = version.min(4);
                     let wl_output = registry.bind::<WlOutput, _, _>(name, v, qh, name);
@@ -1123,6 +1231,15 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     }
                     state.bound_output_order.retain(|&id| id != name);
                 }
+                if state.seats.remove(&name).is_some()
+                    && state.seats.values().all(|s| s.pointer.is_none())
+                {
+                    if let Some((output_idx, _, _)) = state.hovered_pointer.take() {
+                        state
+                            .pointer_events
+                            .push(WaylandPointerEvent::Leave { output_idx });
+                    }
+                }
             }
             _ => {}
         }
@@ -1186,6 +1303,119 @@ impl Dispatch<WlSurface, usize> for WaylandState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<WlSeat, u32> for WaylandState {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        &global_name: &u32,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            if let WEnum::Value(caps) = capabilities {
+                let has_ptr = caps.contains(wl_seat::Capability::Pointer);
+                if let Some(bound) = state.seats.get_mut(&global_name) {
+                    if has_ptr {
+                        if bound.pointer.is_none() {
+                            bound.pointer = Some(seat.get_pointer(qh, global_name));
+                            debug!(seat = global_name, "bound wl_pointer on seat");
+                        }
+                    } else if let Some(ptr) = bound.pointer.take() {
+                        if ptr.version() >= 3 {
+                            ptr.release();
+                        }
+                        if state.seats.values().all(|s| s.pointer.is_none()) {
+                            if let Some((output_idx, _, _)) = state.hovered_pointer.take() {
+                                state
+                                    .pointer_events
+                                    .push(WaylandPointerEvent::Leave { output_idx });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, u32> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _pointer: &WlPointer,
+        event: wl_pointer::Event,
+        _global_name: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                if let Some(output_idx) = state.find_surface_index(&surface) {
+                    state.hovered_pointer = Some((output_idx, surface_x, surface_y));
+                    state.pointer_events.push(WaylandPointerEvent::Enter {
+                        output_idx,
+                        x: surface_x,
+                        y: surface_y,
+                    });
+                }
+            }
+            wl_pointer::Event::Leave { surface, .. } => {
+                let output_idx = state
+                    .find_surface_index(&surface)
+                    .or_else(|| state.hovered_pointer.map(|(idx, _, _)| idx));
+                if let Some(output_idx) = output_idx {
+                    if state
+                        .hovered_pointer
+                        .is_some_and(|(idx, _, _)| idx == output_idx)
+                    {
+                        state.hovered_pointer = None;
+                    }
+                    state
+                        .pointer_events
+                        .push(WaylandPointerEvent::Leave { output_idx });
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                if let Some((output_idx, ref mut lx, ref mut ly)) = state.hovered_pointer {
+                    *lx = surface_x;
+                    *ly = surface_y;
+                    state.pointer_events.push(WaylandPointerEvent::Motion {
+                        output_idx,
+                        x: surface_x,
+                        y: surface_y,
+                    });
+                }
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: btn_state,
+                ..
+            } => {
+                if let Some((output_idx, x, y)) = state.hovered_pointer {
+                    let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                    state.pointer_events.push(WaylandPointerEvent::Button {
+                        output_idx,
+                        button,
+                        pressed,
+                        x,
+                        y,
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1446,6 +1676,15 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for WaylandState {
                 if let Some(out) = state.surfaces.get_mut(output_idx) {
                     warn!(output = %out.name, "layer surface closed by compositor");
                     out.closed = true;
+                }
+                if state
+                    .hovered_pointer
+                    .is_some_and(|(idx, _, _)| idx == output_idx)
+                {
+                    state.hovered_pointer = None;
+                    state
+                        .pointer_events
+                        .push(WaylandPointerEvent::Leave { output_idx });
                 }
             }
             _ => {}

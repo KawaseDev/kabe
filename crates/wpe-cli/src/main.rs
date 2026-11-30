@@ -554,9 +554,9 @@ fn verify_single_video(project: &ProjectInfo, thumb_dir: Option<&Path>) -> Verif
     let run_check = || -> Result<(String, Option<String>)> {
         let video_path = resolve_video_path(project)?;
         let mut dec = VideoDecoder::open_file(&video_path, true)?;
-        let info = dec.info();
 
         let mut dmabuf_ok = false;
+        let mut sw_fallback_ok = false;
         let mut fourcc_str = String::from("-");
         for _ in 0..2 {
             match dec.next_frame_dmabuf()? {
@@ -566,9 +566,23 @@ fn verify_single_video(project: &ProjectInfo, thumb_dir: Option<&Path>) -> Verif
                         fourcc_str = f.fourcc_str();
                     }
                 }
-                DecodedFrame::Rgba { .. } => {}
+                DecodedFrame::Rgba {
+                    width,
+                    height,
+                    data,
+                    ..
+                } => {
+                    let expected = (width as usize)
+                        .checked_mul(height as usize)
+                        .and_then(|px| px.checked_mul(4));
+                    if width > 0 && height > 0 && expected == Some(data.len()) {
+                        sw_fallback_ok = true;
+                    }
+                }
             }
         }
+        // Re-query decoder info after decoding frames so software fallback is reflected.
+        let info = dec.info();
 
         let (mut w, mut h, mut rgba, _pts) = dec.next_frame_rgba()?;
         let mut metrics = analyze_rgba(&rgba);
@@ -587,29 +601,49 @@ fn verify_single_video(project: &ProjectInfo, thumb_dir: Option<&Path>) -> Verif
             }
         }
 
+        let rgba_len = rgba.len();
+        let expected_rgba_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4));
+        let rgba_valid = w > 0 && h > 0 && expected_rgba_len == Some(rgba_len);
+
         if let Some(td) = thumb_dir {
-            let out = td.join(format!("{}.png", project.id));
-            save_rgba_thumbnail(&out, w, h, rgba)?;
+            if rgba_valid {
+                let out = td.join(format!("{}.png", project.id));
+                save_rgba_thumbnail(&out, w, h, rgba)?;
+            }
         }
 
+        let dmabuf_label = if dmabuf_ok {
+            format!("true({fourcc_str})")
+        } else if sw_fallback_ok {
+            "sw-fallback".to_string()
+        } else {
+            format!("false({fourcc_str})")
+        };
+
         let details = format!(
-            "{}x{} {:.1}fps codec={} vaapi={} dmabuf={}({}) luma={:.1} non_black={:.1}%",
+            "{}x{} {:.1}fps codec={} vaapi={} dmabuf={} luma={:.1} non_black={:.1}%",
             info.width,
             info.height,
             info.fps,
             info.codec_name,
             info.hw_accel,
-            dmabuf_ok,
-            fourcc_str,
+            dmabuf_label,
             metrics.mean_brightness,
             metrics.non_black_pct
         );
 
         let mut fail_reasons = Vec::new();
-        if !info.hw_accel {
-            fail_reasons.push("VA-API hardware acceleration inactive".to_string());
+        if !rgba_valid {
+            fail_reasons.push(format!(
+                "invalid decoded RGBA frame ({w}x{h}, {rgba_len} bytes)"
+            ));
         }
-        if !dmabuf_ok {
+        if !dmabuf_ok && !sw_fallback_ok {
+            if !info.hw_accel {
+                fail_reasons.push("VA-API hardware acceleration inactive".to_string());
+            }
             fail_reasons.push("DMABUF export failed".to_string());
         }
         if metrics.non_black_pct < 0.1 {
@@ -1664,5 +1698,25 @@ mod tests {
         ];
         assert_eq!(compute_scene_render_size(&targets, &outputs, 1440), (2560, 1440));
         assert_eq!(compute_scene_render_size(&targets, &outputs, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn verify_single_video_passes_sw_fallback_on_3839018419() {
+        let workshop = default_workshop_dir();
+        if !workshop.join("3839018419").is_dir() {
+            return;
+        }
+        let proj = ProjectInfo::load("3839018419", &workshop, &[]).expect("load 3839018419");
+        let entry = verify_single_video(&proj, None);
+        assert_eq!(
+            entry.status, "PASS",
+            "expected 3839018419 video to pass, got: {} ({:?})",
+            entry.details, entry.failure_reason
+        );
+        assert!(
+            entry.details.contains("dmabuf=sw-fallback") || entry.details.contains("dmabuf=true("),
+            "unexpected dmabuf status in details: {}",
+            entry.details
+        );
     }
 }

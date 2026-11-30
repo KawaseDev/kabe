@@ -306,12 +306,111 @@ impl FromWeValue for ShaderValue {
     }
 }
 
-/// A Wallpaper Engine property value that may be static, bound to a user property, or driven by a SceneScript.
+/// A single keyframe on a Wallpaper Engine property timeline animation channel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineKeyframe {
+    pub frame: f32,
+    pub value: f32,
+}
+
+/// Property timeline keyframe animation (`"animation": { "c0": [...], "options": { "fps", "length", "mode" } }`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineAnim {
+    pub fps: f32,
+    pub length: f32,
+    pub mode: String,
+    pub relative: bool,
+    pub channels: Vec<Vec<TimelineKeyframe>>,
+}
+
+impl TimelineAnim {
+    /// Sample animation channel `ch` (`0 = c0`, `1 = c1`, `2 = c2`, `3 = c3`) at `time_sec`.
+    /// Supports `"loop"`, `"mirror"`, and `"single"` (clamped at `length`) wrapping modes
+    /// with smooth/linear interpolation between sorted keyframes.
+    pub fn sample_channel(&self, ch: usize, time_sec: f32) -> Option<f32> {
+        let kfs = self.channels.get(ch)?;
+        if kfs.is_empty() {
+            return None;
+        }
+        if kfs.len() == 1 {
+            return Some(kfs[0].value);
+        }
+
+        let fps = if self.fps.is_finite() && self.fps > 0.0 {
+            self.fps
+        } else {
+            30.0
+        };
+        let last_kf_frame = kfs.last().map(|k| k.frame).unwrap_or(0.0);
+        let length = if self.length.is_finite() && self.length > 0.0 {
+            self.length
+        } else {
+            last_kf_frame.max(0.0)
+        };
+
+        let raw_frame = if time_sec.is_finite() {
+            time_sec.max(0.0) * fps
+        } else {
+            0.0
+        };
+
+        let frame = match self.mode.trim().to_ascii_lowercase().as_str() {
+            "single" => {
+                if length > 0.0 {
+                    raw_frame.min(length)
+                } else {
+                    raw_frame
+                }
+            }
+            "mirror" => {
+                if length > 0.0 {
+                    let period = length * 2.0;
+                    let m = raw_frame.rem_euclid(period);
+                    if m <= length { m } else { period - m }
+                } else {
+                    0.0
+                }
+            }
+            _ => {
+                // "loop" (default)
+                if length > 0.0 {
+                    raw_frame.rem_euclid(length)
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        if frame <= kfs[0].frame {
+            return Some(kfs[0].value);
+        }
+        let last = kfs[kfs.len() - 1];
+        if frame >= last.frame {
+            return Some(last.value);
+        }
+
+        // Binary search for the first keyframe with `kf.frame > frame`
+        let hi = kfs.partition_point(|k| k.frame <= frame);
+        let lo = hi.saturating_sub(1);
+        let k0 = kfs[lo];
+        let k1 = kfs[hi.min(kfs.len() - 1)];
+        let span = k1.frame - k0.frame;
+        if span <= 1e-6 {
+            return Some(k1.value);
+        }
+        let t = ((frame - k0.frame) / span).clamp(0.0, 1.0);
+        Some(k0.value + (k1.value - k0.value) * t)
+    }
+}
+
+/// A Wallpaper Engine property value that may be static, bound to a user property, driven by a SceneScript,
+/// or animated via a property timeline keyframe animation.
 #[derive(Debug, Clone)]
 pub struct DynamicVal<T> {
     pub default: T,
     pub user: Option<UserBinding>,
     pub script: Option<ScriptBinding>,
+    pub animation: Option<TimelineAnim>,
 }
 
 impl<T> DynamicVal<T> {
@@ -320,16 +419,22 @@ impl<T> DynamicVal<T> {
             default,
             user: None,
             script: None,
+            animation: None,
         }
     }
 
     pub fn is_scripted(&self) -> bool {
         self.script.is_some()
     }
+
+    pub fn has_animation(&self) -> bool {
+        self.animation.is_some()
+    }
 }
 
 impl<T: FromWeValue> DynamicVal<T> {
-    /// Parse a WE field that may be a primitive, string, or `{ "value": ..., "user": ..., "script": ..., "scriptproperties": ... }`.
+    /// Parse a WE field that may be a primitive, string, or
+    /// `{ "value": ..., "user": ..., "script": ..., "scriptproperties": ..., "animation": ... }`.
     pub fn parse_json(val: Option<&Value>, fallback: T) -> Self {
         let Some(v) = val else {
             return Self::constant(fallback);
@@ -340,7 +445,8 @@ impl<T: FromWeValue> DynamicVal<T> {
         if let Some(obj) = v.as_object() {
             let has_wrapper = obj.contains_key("value")
                 || obj.contains_key("user")
-                || obj.contains_key("script");
+                || obj.contains_key("script")
+                || obj.contains_key("animation");
             if has_wrapper {
                 let default = obj
                     .get("value")
@@ -361,10 +467,13 @@ impl<T: FromWeValue> DynamicVal<T> {
                     }
                 });
 
+                let animation = obj.get("animation").and_then(parse_timeline_anim);
+
                 return Self {
                     default,
                     user,
                     script,
+                    animation,
                 };
             }
         }
@@ -379,6 +488,194 @@ impl<T: FromWeValue> DynamicVal<T> {
             self.default.clone()
         }
     }
+}
+
+impl DynamicVal<f32> {
+    /// Resolve the value at `time_sec`, evaluating any attached `TimelineAnim` if present.
+    pub fn resolve_at(&self, props: &UserProperties, time_sec: f32) -> f32 {
+        let base = self.resolve(props);
+        if let Some(ref anim) = self.animation
+            && let Some(v) = anim.sample_channel(0, time_sec)
+        {
+            return if anim.relative { base + v } else { v };
+        }
+        base
+    }
+}
+
+impl DynamicVal<Vec2> {
+    /// Resolve the `Vec2` value at `time_sec`, evaluating any attached `TimelineAnim` if present.
+    pub fn resolve_at(&self, props: &UserProperties, time_sec: f32) -> Vec2 {
+        let base = self.resolve(props);
+        let Some(ref anim) = self.animation else {
+            return base;
+        };
+        let x = anim
+            .sample_channel(0, time_sec)
+            .map(|v| if anim.relative { base.x + v } else { v })
+            .unwrap_or(base.x);
+        let y = anim
+            .sample_channel(1, time_sec)
+            .map(|v| if anim.relative { base.y + v } else { v })
+            .unwrap_or(base.y);
+        Vec2::new(x, y)
+    }
+}
+
+impl DynamicVal<Vec3> {
+    /// Resolve the `Vec3` value at `time_sec`, evaluating any attached `TimelineAnim` if present.
+    pub fn resolve_at(&self, props: &UserProperties, time_sec: f32) -> Vec3 {
+        let base = self.resolve(props);
+        let Some(ref anim) = self.animation else {
+            return base;
+        };
+        let x = anim
+            .sample_channel(0, time_sec)
+            .map(|v| if anim.relative { base.x + v } else { v })
+            .unwrap_or(base.x);
+        let y = anim
+            .sample_channel(1, time_sec)
+            .map(|v| if anim.relative { base.y + v } else { v })
+            .unwrap_or(base.y);
+        let z = anim
+            .sample_channel(2, time_sec)
+            .map(|v| if anim.relative { base.z + v } else { v })
+            .unwrap_or(base.z);
+        Vec3::new(x, y, z)
+    }
+}
+
+impl DynamicVal<Vec4> {
+    /// Resolve the `Vec4` value at `time_sec`, evaluating any attached `TimelineAnim` if present.
+    pub fn resolve_at(&self, props: &UserProperties, time_sec: f32) -> Vec4 {
+        let base = self.resolve(props);
+        let Some(ref anim) = self.animation else {
+            return base;
+        };
+        let x = anim
+            .sample_channel(0, time_sec)
+            .map(|v| if anim.relative { base.x + v } else { v })
+            .unwrap_or(base.x);
+        let y = anim
+            .sample_channel(1, time_sec)
+            .map(|v| if anim.relative { base.y + v } else { v })
+            .unwrap_or(base.y);
+        let z = anim
+            .sample_channel(2, time_sec)
+            .map(|v| if anim.relative { base.z + v } else { v })
+            .unwrap_or(base.z);
+        let w = anim
+            .sample_channel(3, time_sec)
+            .map(|v| if anim.relative { base.w + v } else { v })
+            .unwrap_or(base.w);
+        Vec4::new(x, y, z, w)
+    }
+}
+
+impl DynamicVal<ShaderValue> {
+    /// Resolve the `ShaderValue` at `time_sec`, evaluating any attached `TimelineAnim` if present.
+    pub fn resolve_at(&self, props: &UserProperties, time_sec: f32) -> ShaderValue {
+        let base = self.resolve(props);
+        let Some(ref anim) = self.animation else {
+            return base;
+        };
+        let apply = |ch: usize, b: f32| -> f32 {
+            anim.sample_channel(ch, time_sec)
+                .map(|v| if anim.relative { b + v } else { v })
+                .unwrap_or(b)
+        };
+        let ch_count = anim.channels.len();
+        match base {
+            ShaderValue::Vec4(v) => {
+                ShaderValue::Vec4(Vec4::new(apply(0, v.x), apply(1, v.y), apply(2, v.z), apply(3, v.w)))
+            }
+            ShaderValue::Vec3(v) => {
+                ShaderValue::Vec3(Vec3::new(apply(0, v.x), apply(1, v.y), apply(2, v.z)))
+            }
+            ShaderValue::Vec2(v) => ShaderValue::Vec2(Vec2::new(apply(0, v.x), apply(1, v.y))),
+            ShaderValue::Float(v) => match ch_count {
+                2 => ShaderValue::Vec2(Vec2::new(apply(0, v), apply(1, v))),
+                3 => ShaderValue::Vec3(Vec3::new(apply(0, v), apply(1, v), apply(2, v))),
+                4 => ShaderValue::Vec4(Vec4::new(apply(0, v), apply(1, v), apply(2, v), apply(3, v))),
+                _ => ShaderValue::Float(apply(0, v)),
+            },
+            ShaderValue::Int(i) => ShaderValue::Float(apply(0, i as f32)),
+        }
+    }
+}
+
+fn parse_timeline_anim(v: &Value) -> Option<TimelineAnim> {
+    let obj = v.as_object()?;
+    let opts = obj.get("options").and_then(|o| o.as_object());
+    let fps = opts
+        .and_then(|o| o.get("fps"))
+        .map(|f| f32::from_json_value(f, 30.0))
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(30.0);
+    let mut length = opts
+        .and_then(|o| o.get("length"))
+        .map(|l| f32::from_json_value(l, 0.0))
+        .filter(|l| l.is_finite() && *l >= 0.0)
+        .unwrap_or(0.0);
+    let mode = opts
+        .and_then(|o| o.get("mode"))
+        .and_then(|m| m.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("loop")
+        .to_string();
+    let relative = obj
+        .get("relative")
+        .map(|r| bool::from_json_value(r, false))
+        .unwrap_or(false);
+
+    let channel_keys = ["c0", "c1", "c2", "c3"];
+    let mut channels: Vec<Vec<TimelineKeyframe>> = Vec::new();
+    let mut last_non_empty = 0usize;
+    let mut max_frame = 0.0f32;
+
+    for (idx, key) in channel_keys.iter().enumerate() {
+        let mut kfs = Vec::new();
+        if let Some(arr) = obj.get(*key).and_then(|c| c.as_array()) {
+            kfs.reserve(arr.len());
+            for item in arr {
+                if let Some(kobj) = item.as_object() {
+                    let frame = kobj
+                        .get("frame")
+                        .map(|f| f32::from_json_value(f, 0.0))
+                        .unwrap_or(0.0);
+                    let value = kobj
+                        .get("value")
+                        .map(|val| f32::from_json_value(val, 0.0))
+                        .unwrap_or(0.0);
+                    if frame.is_finite() && value.is_finite() {
+                        max_frame = max_frame.max(frame);
+                        kfs.push(TimelineKeyframe { frame, value });
+                    }
+                }
+            }
+            kfs.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        }
+        if !kfs.is_empty() {
+            last_non_empty = idx + 1;
+        }
+        channels.push(kfs);
+    }
+
+    if last_non_empty == 0 {
+        return None;
+    }
+    channels.truncate(last_non_empty);
+    if length <= 0.0 {
+        length = max_frame;
+    }
+
+    Some(TimelineAnim {
+        fps,
+        length,
+        mode,
+        relative,
+        channels,
+    })
 }
 
 fn parse_user_binding(v: &Value) -> Option<UserBinding> {

@@ -6,7 +6,7 @@ use anyhow::Result;
 use crate::transpiler::TranspiledShader;
 
 /// Bump this tag whenever transpiler output format or preamble changes to invalidate stale cache entries.
-pub const SHADER_CACHE_VERSION_TAG: &str = "wpe-shader-v1-glsl450";
+pub const SHADER_CACHE_VERSION_TAG: &str = "wpe-shader-v2-glsl450";
 
 /// Compute a deterministic 32-byte Blake3 cache key for a shader compilation request.
 pub fn compute_cache_key(

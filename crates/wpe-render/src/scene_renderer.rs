@@ -716,7 +716,10 @@ struct CompiledEffectPass {
     blending: BlendMode,
     textures: [TexBinding; 9],
     constants: AHashMap<String, ShaderValue>,
-    is_static: bool,
+    animated_constants: Vec<(String, DynamicVal<ShaderValue>)>,
+    has_animated_tex: bool,
+    uses_full_framebuffer: bool,
+    uses_composite_fbo: bool,
     is_blur_or_bloom: bool,
 }
 
@@ -727,6 +730,7 @@ struct CompiledEffect {
     passes: Vec<CompiledEffectPass>,
     persistent_fbos: AHashMap<String, Fbo>,
     uses_full_framebuffer: bool,
+    uses_composite_fbo: bool,
     has_animated_tex: bool,
 }
 
@@ -750,6 +754,7 @@ struct ImageLayerRuntime {
     using_fallback_shader: bool,
     textures: [TexBinding; 9],
     constants: AHashMap<String, ShaderValue>,
+    animated_constants: Vec<(String, DynamicVal<ShaderValue>)>,
     puppet: Option<PuppetMeshGpu>,
     effects: Vec<CompiledEffect>,
     bake_once: bool,
@@ -758,6 +763,7 @@ struct ImageLayerRuntime {
     sprite_frame_idx: usize,
     has_animated_tex: bool,
     has_blendmode_screen_read: bool,
+    uses_composite_fbo: bool,
 }
 
 struct ParticleEmitterRuntime {
@@ -897,6 +903,7 @@ pub struct SceneRenderer {
     gl: Arc<glow::Context>,
     perf: PerfConfig,
     opts: RenderOptions,
+    user_props: UserProperties,
     scene: SceneData,
     render_w: u32,
     render_h: u32,
@@ -929,6 +936,8 @@ pub struct SceneRenderer {
     fbo_pool: FboPool,
     master_fbo: Fbo,
     bg_copy_fbo: Option<Fbo>,
+    scene_composite_fbos: AHashMap<String, Fbo>,
+    composite_capture_targets: AHashMap<usize, Vec<String>>,
     tex_store: TexStore,
     program_cache: ProgramCache,
     builtin_quad: GlProgram,
@@ -941,6 +950,9 @@ pub struct SceneRenderer {
     unit_quad_vbo: glow::Buffer,
     effect_quad_vao: glow::VertexArray,
     effect_quad_vbo: glow::Buffer,
+    pixel_quad_vao: glow::VertexArray,
+    pixel_quad_vbo: glow::Buffer,
+    pixel_quad_size: (u32, u32),
     empty_vao: glow::VertexArray,
     timer_queries: [Option<glow::Query>; 2],
     timer_query_started: [bool; 2],
@@ -1033,6 +1045,19 @@ impl SceneRenderer {
                 QuadVertex { pos: [-1.0, -1.0, 0.0], uv: [0.0, 0.0] },
                 QuadVertex { pos: [ 1.0,  1.0, 0.0], uv: [1.0, 1.0] },
                 QuadVertex { pos: [-1.0,  1.0, 0.0], uv: [0.0, 1.0] },
+            ],
+        )?;
+
+        // Dynamic pixel-space quad [-w/2..+w/2, -h/2..+h/2] for WE effect passes (e.g. vertex-mode skew/perspective)
+        let (pixel_quad_vao, pixel_quad_vbo) = create_dynamic_quad_vao(
+            &gl,
+            &[
+                QuadVertex { pos: [-1.0,  1.0, 0.0], uv: [0.0, 0.0] },
+                QuadVertex { pos: [ 1.0,  1.0, 0.0], uv: [1.0, 0.0] },
+                QuadVertex { pos: [ 1.0, -1.0, 0.0], uv: [1.0, 1.0] },
+                QuadVertex { pos: [-1.0,  1.0, 0.0], uv: [0.0, 0.0] },
+                QuadVertex { pos: [ 1.0, -1.0, 0.0], uv: [1.0, 1.0] },
+                QuadVertex { pos: [-1.0, -1.0, 0.0], uv: [0.0, 1.0] },
             ],
         )?;
 
@@ -1263,52 +1288,207 @@ impl SceneRenderer {
         register_scene_scripts(&mut script_engine, &scene.objects, props, &mut scene_uses_audio);
         script_engine.init_all();
         script_engine.apply_all_user_properties();
+        // Dispatch initial PLAYBACK_STOPPED so media-only widgets hide cleanly when no music is playing.
+        script_engine.dispatch_media_playback_changed(0);
+
+        // Discover cross-layer `_rt_imageLayerComposite_<id>_a/b` targets referenced by any effect/material.
+        let mut composite_capture_targets: AHashMap<usize, Vec<String>> = AHashMap::new();
+        {
+            let mut register_composite_ref = |binding: &TexBinding| {
+                if let TexBinding::NamedFbo(name) = binding
+                    && let Some(src_id) = parse_layer_composite_id(name)
+                    && let Some(&src_idx) = id_to_idx.get(&src_id)
+                {
+                    let list = composite_capture_targets.entry(src_idx).or_default();
+                    if !list.iter().any(|n| n == name) {
+                        list.push(name.clone());
+                    }
+                }
+            };
+            for layer in &layers {
+                match &layer.payload {
+                    LayerPayload::Image(img_rt) => {
+                        for b in &img_rt.textures {
+                            register_composite_ref(b);
+                        }
+                        for eff in &img_rt.effects {
+                            for pass in &eff.passes {
+                                for b in &pass.textures {
+                                    register_composite_ref(b);
+                                }
+                            }
+                        }
+                    }
+                    LayerPayload::Text(text_rt) => {
+                        for eff in &text_rt.effects {
+                            for pass in &eff.passes {
+                                for b in &pass.textures {
+                                    register_composite_ref(b);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Mark eligible static-effect layers for one-time baking (invalidated automatically if a
         // script mutates color/alpha/effects via LayerDirtyFlags!).
         if perf.cache_static_layers {
+            let mouse_active = !opts.disable_mouse;
+            let camera_parallax_active = parallax_enabled && !opts.disable_parallax;
             for (idx, layer) in layers.iter_mut().enumerate() {
                 let is_scripted = script_engine.is_layer_scripted(idx);
+                let layer_parallax_depth = script_engine
+                    .state()
+                    .layers
+                    .get(idx)
+                    .map(|l| l.parallax_depth)
+                    .unwrap_or(Vec2::ONE);
+                let parallax_active_for_layer =
+                    camera_parallax_active && layer_parallax_depth.length_squared() > 1e-6;
+                let captures_composite = composite_capture_targets.contains_key(&idx);
+
+                let obj_ref = scene.objects.get(idx);
+                let obj_has_anim = obj_ref.is_some_and(|o| {
+                    o.origin.has_animation()
+                        || o.scale.has_animation()
+                        || o.angles.has_animation()
+                        || o.visible.has_animation()
+                });
+
                 match &mut layer.payload {
                     LayerPayload::Image(img_rt) => {
                         let effects_static = img_rt.effects.iter().all(|e| {
                             !e.uses_full_framebuffer
+                                && !e.uses_composite_fbo
                                 && !e.has_animated_tex
-                                && e.passes.iter().all(|p| p.is_static)
+                                && !e.fbo_specs.iter().any(|f| f.unique)
+                                && e.passes.iter().all(|p| {
+                                    !p.has_animated_tex
+                                        && !p.uses_full_framebuffer
+                                        && !p.uses_composite_fbo
+                                        && p.animated_constants.is_empty()
+                                        && p.program.as_ref().is_none_or(|prog| {
+                                            is_shader_static_for_layer(
+                                                &prog.deps,
+                                                parallax_active_for_layer,
+                                                mouse_active,
+                                            )
+                                        })
+                                })
                         });
                         // Also allow baking if only transform/visibility scripts exist (no dynamic effect scripts)
-                        let has_effect_script = scene.objects.get(idx).is_some_and(|o| match &o.kind {
-                            ObjectKind::Image(im) => {
-                                im.alpha.is_scripted()
-                                    || im.color.is_scripted()
-                                    || im.effects.iter().any(|e| {
-                                        e.visible.is_scripted()
-                                            || e.passes.iter().any(|p| {
-                                                p.constant_shader_values.values().any(|v| v.is_scripted())
-                                            })
-                                    })
-                            }
-                            _ => false,
-                        });
+                        let (has_effect_script, has_img_anim) =
+                            obj_ref.map_or((false, false), |o| match &o.kind {
+                                ObjectKind::Image(im) => {
+                                    let eff_script = im.alpha.is_scripted()
+                                        || im.color.is_scripted()
+                                        || im.brightness.is_scripted()
+                                        || im.effects.iter().any(|e| {
+                                            e.visible.is_scripted()
+                                                || e.passes.iter().any(|p| {
+                                                    p.constant_shader_values
+                                                        .values()
+                                                        .any(|v| v.is_scripted())
+                                                })
+                                        });
+                                    let img_anim = im.alpha.has_animation()
+                                        || im.color.has_animation()
+                                        || im.brightness.has_animation()
+                                        || im.effects.iter().any(|e| {
+                                            e.visible.has_animation()
+                                                || e.passes.iter().any(|p| {
+                                                    p.constant_shader_values
+                                                        .values()
+                                                        .any(|v| v.has_animation())
+                                                })
+                                        });
+                                    (eff_script, img_anim)
+                                }
+                                _ => (false, false),
+                            });
+                        let base_shader_static = is_shader_static_for_layer(
+                            &img_rt.program.deps,
+                            parallax_active_for_layer,
+                            mouse_active,
+                        );
                         if !img_rt.effects.is_empty()
                             && (!is_scripted || !has_effect_script)
+                            && !obj_has_anim
+                            && !has_img_anim
+                            && img_rt.animated_constants.is_empty()
                             && img_rt.puppet.is_none()
                             && !img_rt.has_animated_tex
                             && !img_rt.passthrough
                             && !img_rt.has_blendmode_screen_read
-                            && img_rt.program.deps.is_static()
+                            && !img_rt.uses_composite_fbo
+                            && !captures_composite
+                            && base_shader_static
                             && effects_static
                         {
                             img_rt.bake_once = true;
                         }
                     }
                     LayerPayload::Text(text_rt) => {
+                        let (has_text_effect_script, has_text_anim) =
+                            obj_ref.map_or((false, false), |o| match &o.kind {
+                                ObjectKind::Text(t) => {
+                                    let eff_script = t.alpha.is_scripted()
+                                        || t.color.is_scripted()
+                                        || t.brightness.is_scripted()
+                                        || t.effects.iter().any(|e| {
+                                            e.visible.is_scripted()
+                                                || e.passes.iter().any(|p| {
+                                                    p.constant_shader_values
+                                                        .values()
+                                                        .any(|v| v.is_scripted())
+                                                })
+                                        });
+                                    let anim = t.text.has_animation()
+                                        || t.alpha.has_animation()
+                                        || t.color.has_animation()
+                                        || t.brightness.has_animation()
+                                        || t.pointsize.has_animation()
+                                        || t.effects.iter().any(|e| {
+                                            e.visible.has_animation()
+                                                || e.passes.iter().any(|p| {
+                                                    p.constant_shader_values
+                                                        .values()
+                                                        .any(|v| v.has_animation())
+                                                })
+                                        });
+                                    (eff_script, anim)
+                                }
+                                _ => (false, false),
+                            });
+                        // TextRenderer automatically invalidates `baked_fbo` whenever text content changes,
+                        // so text layers whose scripts only update text/origin/visibility can safely bake
+                        // static effects (like tint/shadow/glow) between text updates!
                         if !text_rt.effects.is_empty()
-                            && !is_scripted
+                            && (!is_scripted || !has_text_effect_script)
+                            && !obj_has_anim
+                            && !has_text_anim
+                            && !captures_composite
                             && text_rt.effects.iter().all(|e| {
                                 !e.uses_full_framebuffer
+                                    && !e.uses_composite_fbo
                                     && !e.has_animated_tex
-                                    && e.passes.iter().all(|p| p.is_static)
+                                    && !e.fbo_specs.iter().any(|f| f.unique)
+                                    && e.passes.iter().all(|p| {
+                                        !p.has_animated_tex
+                                            && !p.uses_full_framebuffer
+                                            && !p.uses_composite_fbo
+                                            && p.animated_constants.is_empty()
+                                            && p.program.as_ref().is_none_or(|prog| {
+                                                is_shader_static_for_layer(
+                                                    &prog.deps,
+                                                    parallax_active_for_layer,
+                                                    mouse_active,
+                                                )
+                                            })
+                                    })
                             })
                         {
                             text_rt.bake_once = true;
@@ -1340,6 +1520,7 @@ impl SceneRenderer {
             gl,
             perf,
             opts,
+            user_props: props.clone(),
             scene,
             render_w: rw,
             render_h: rh,
@@ -1373,6 +1554,8 @@ impl SceneRenderer {
             fbo_pool: FboPool::new(),
             master_fbo,
             bg_copy_fbo: None,
+            scene_composite_fbos: AHashMap::new(),
+            composite_capture_targets,
             tex_store,
             program_cache,
             builtin_quad,
@@ -1385,6 +1568,9 @@ impl SceneRenderer {
             unit_quad_vbo,
             effect_quad_vao,
             effect_quad_vbo,
+            pixel_quad_vao,
+            pixel_quad_vbo,
+            pixel_quad_size: (0, 0),
             empty_vao,
             timer_queries,
             timer_query_started: [false; 2],
@@ -1444,6 +1630,9 @@ impl SceneRenderer {
         let cursor_world = Vec2::new(ptr.x * self.ortho_w, (1.0 - ptr.y) * self.ortho_h);
         self.script_engine
             .update_frame(dt, self.runtime_sec, cursor_world, &audio.left_16, &audio.right_16);
+
+        // Evaluate property timeline keyframe animations at current runtime
+        self.apply_timeline_animations();
 
         // Evaluate parent->child world transforms, puppet bone worlds, and visibility
         self.evaluate_scene_graph(dt, cursor_world, audio_avg);
@@ -1684,8 +1873,71 @@ impl SceneRenderer {
     }
 
     // ------------------------------------------------------------------------
-    // Scene graph, puppet skinning, and particle simulation
+    // Scene graph, timeline animations, puppet skinning, and particle simulation
     // ------------------------------------------------------------------------
+
+    fn apply_timeline_animations(&mut self) {
+        let t = self.runtime_sec;
+        let props = &self.user_props;
+        let mut st = self.script_engine.state_mut();
+        for (idx, obj) in self.scene.objects.iter().enumerate() {
+            let Some(sl) = st.layers.get_mut(idx) else {
+                continue;
+            };
+            if obj.origin.has_animation() && !obj.origin.is_scripted() {
+                sl.origin = obj.origin.resolve_at(props, t);
+            }
+            if obj.scale.has_animation() && !obj.scale.is_scripted() {
+                sl.scale = obj.scale.resolve_at(props, t);
+            }
+            if obj.angles.has_animation() && !obj.angles.is_scripted() {
+                sl.angles = obj.angles.resolve_at(props, t);
+            }
+            if obj.parallax_depth.has_animation() && !obj.parallax_depth.is_scripted() {
+                sl.parallax_depth = obj.parallax_depth.resolve_at(props, t);
+            }
+            match &obj.kind {
+                ObjectKind::Image(img) => {
+                    if img.alpha.has_animation() && !img.alpha.is_scripted() {
+                        sl.alpha = img.alpha.resolve_at(props, t);
+                    }
+                    if img.color.has_animation() && !img.color.is_scripted() {
+                        sl.color = img.color.resolve_at(props, t);
+                    }
+                    if img.brightness.has_animation() && !img.brightness.is_scripted() {
+                        if let Some(LayerPayload::Image(img_rt)) =
+                            self.layers.get_mut(idx).map(|l| &mut l.payload)
+                        {
+                            img_rt.brightness_default = img.brightness.resolve_at(props, t);
+                        }
+                    }
+                }
+                ObjectKind::Text(tobj) => {
+                    if tobj.alpha.has_animation() && !tobj.alpha.is_scripted() {
+                        sl.alpha = tobj.alpha.resolve_at(props, t);
+                    }
+                    if tobj.color.has_animation() && !tobj.color.is_scripted() {
+                        sl.color = tobj.color.resolve_at(props, t);
+                    }
+                    if tobj.brightness.has_animation() && !tobj.brightness.is_scripted() {
+                        if let Some(LayerPayload::Text(text_rt)) =
+                            self.layers.get_mut(idx).map(|l| &mut l.payload)
+                        {
+                            text_rt.brightness_default = tobj.brightness.resolve_at(props, t);
+                        }
+                    }
+                    if tobj.pointsize.has_animation() && !tobj.pointsize.is_scripted() {
+                        if let Some(LayerPayload::Text(text_rt)) =
+                            self.layers.get_mut(idx).map(|l| &mut l.payload)
+                        {
+                            text_rt.pointsize_default = tobj.pointsize.resolve_at(props, t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     fn evaluate_scene_graph(&mut self, dt: f32, cursor_world: Vec2, audio_avg: f32) {
         let topo_len = self.topo_order.len();
@@ -1950,6 +2202,136 @@ impl SceneRenderer {
         dst.tex
     }
 
+    fn capture_master_region_to_fbo(&mut self, dst: Fbo, mvp: Mat4) {
+        // Project unit-quad corners into master_fbo UV space (OpenGL bottom-up: NDC [-1..1] -> [0..1]).
+        let p_tl = mvp.project_point3(Vec3::new(-0.5, 0.5, 0.0));
+        let p_tr = mvp.project_point3(Vec3::new(0.5, 0.5, 0.0));
+        let p_bl = mvp.project_point3(Vec3::new(-0.5, -0.5, 0.0));
+        let uv_tl = p_tl.truncate() * 0.5 + Vec2::splat(0.5);
+        let uv_tr = p_tr.truncate() * 0.5 + Vec2::splat(0.5);
+        let uv_bl = p_bl.truncate() * 0.5 + Vec2::splat(0.5);
+
+        let rot = Vec4::new(
+            uv_tr.x - uv_tl.x,
+            uv_tr.y - uv_tl.y,
+            uv_bl.x - uv_tl.x,
+            uv_bl.y - uv_tl.y,
+        );
+
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(dst.fbo));
+            self.gl
+                .viewport(0, 0, dst.width as i32, dst.height as i32);
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, Some(self.master_fbo.tex));
+        }
+
+        self.builtin_quad.bind(&self.gl);
+        BlendMode::Normal.apply(&self.gl);
+        self.builtin_quad
+            .set_mat4(&self.gl, "g_ModelViewProjectionMatrix", &Mat4::IDENTITY);
+        self.builtin_quad
+            .set_vec2(&self.gl, "g_Texture0Translation", uv_tl);
+        self.builtin_quad
+            .set_vec4(&self.gl, "g_Texture0Rotation", rot);
+        self.builtin_quad.set_i32(&self.gl, "u_UseSpriteXform", 1);
+        self.builtin_quad.set_vec4(&self.gl, "g_Color4", Vec4::ONE);
+        self.builtin_quad.set_i32(&self.gl, "u_TexFormat", 0);
+        self.builtin_quad.set_i32(&self.gl, "u_BlendMode", 0);
+
+        unsafe {
+            self.gl.bind_vertex_array(Some(self.effect_quad_vao));
+            self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            self.gl.bind_vertex_array(None);
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.master_fbo.fbo));
+            self.gl
+                .viewport(0, 0, self.render_w as i32, self.render_h as i32);
+        }
+        self.stats.draw_calls += 1;
+    }
+
+    fn ensure_scene_composite_fbo(&mut self, name: &str, w: u32, h: u32) -> Option<Fbo> {
+        let w = w.clamp(1, self.render_w.max(1));
+        let h = h.clamp(1, self.render_h.max(1));
+        if let Some(&existing) = self.scene_composite_fbos.get(name) {
+            if existing.width == w && existing.height == h {
+                return Some(existing);
+            }
+            if let Some(old) = self.scene_composite_fbos.remove(name) {
+                old.destroy(&self.gl);
+            }
+        }
+        match Fbo::allocate(&self.gl, w, h, false) {
+            Ok(fbo) => {
+                self.scene_composite_fbos.insert(name.to_string(), fbo);
+                Some(fbo)
+            }
+            Err(e) => {
+                warn!(fbo = %name, error = %e, "failed allocating scene composite FBO");
+                None
+            }
+        }
+    }
+
+    fn store_composite_capture(&mut self, names: &[String], src_fbo: Fbo) {
+        for name in names {
+            let Some(dst) = self.ensure_scene_composite_fbo(name, src_fbo.width, src_fbo.height)
+            else {
+                continue;
+            };
+            unsafe {
+                self.gl
+                    .bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src_fbo.fbo));
+                self.gl
+                    .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(dst.fbo));
+                self.gl.blit_framebuffer(
+                    0,
+                    0,
+                    src_fbo.width as i32,
+                    src_fbo.height as i32,
+                    0,
+                    0,
+                    dst.width as i32,
+                    dst.height as i32,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::LINEAR,
+                );
+                self.gl
+                    .bind_framebuffer(glow::FRAMEBUFFER, Some(self.master_fbo.fbo));
+            }
+        }
+    }
+
+    fn ensure_pixel_quad(&mut self, w: u32, h: u32) {
+        let w = w.max(1);
+        let h = h.max(1);
+        if self.pixel_quad_size == (w, h) {
+            return;
+        }
+        let hw = (w as f32) * 0.5;
+        let hh = (h as f32) * 0.5;
+        let verts = [
+            QuadVertex { pos: [-hw,  hh, 0.0], uv: [0.0, 0.0] },
+            QuadVertex { pos: [ hw,  hh, 0.0], uv: [1.0, 0.0] },
+            QuadVertex { pos: [ hw, -hh, 0.0], uv: [1.0, 1.0] },
+            QuadVertex { pos: [-hw,  hh, 0.0], uv: [0.0, 0.0] },
+            QuadVertex { pos: [ hw, -hh, 0.0], uv: [1.0, 1.0] },
+            QuadVertex { pos: [-hw, -hh, 0.0], uv: [0.0, 1.0] },
+        ];
+        unsafe {
+            self.gl
+                .bind_buffer(glow::ARRAY_BUFFER, Some(self.pixel_quad_vbo));
+            self.gl
+                .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck::cast_slice(&verts));
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+        self.pixel_quad_size = (w, h);
+    }
+
     fn render_image_layer(
         &mut self,
         layer_idx: usize,
@@ -2032,13 +2414,26 @@ impl SceneRenderer {
             world_mat,
             size,
             &alignment,
-            fullscreen || passthrough,
+            fullscreen,
             self.ortho_w,
             self.ortho_h,
         );
 
-        // Passthrough fullscreen/compose layers with NO visible effects are a no-op!
+        let capture_names = self.composite_capture_targets.get(&layer_idx).cloned();
+
+        // Passthrough fullscreen/compose layers with NO visible effects are a no-op UNLESS
+        // another layer references their `_rt_imageLayerComposite_<id>_a/b` snapshot!
         if passthrough && !has_visible_effects {
+            if let Some(ref names) = capture_names {
+                let cw = size.x.round().max(1.0) as u32;
+                let ch = size.y.round().max(1.0) as u32;
+                let mvp = vp * quad_model;
+                for name in names {
+                    if let Some(dst) = self.ensure_scene_composite_fbo(name, cw, ch) {
+                        self.capture_master_region_to_fbo(dst, mvp);
+                    }
+                }
+            }
             return;
         }
 
@@ -2068,8 +2463,8 @@ impl SceneRenderer {
             None
         };
 
-        // FAST PATH 2: Direct render to master FBO when no visible effects!
-        if !has_visible_effects {
+        // FAST PATH 2: Direct render to master FBO when no visible effects (and no composite capture)!
+        if !has_visible_effects && capture_names.is_none() {
             self.draw_image_base(
                 layer_idx,
                 vp,
@@ -2133,26 +2528,34 @@ impl SceneRenderer {
         }
 
         if passthrough {
-            // Fullscreen/compose passthrough layers (fullscreenlayer.json, projectlayer.json)
-            // start from a Y-flipped copy of the current Master Scene FBO (row 0 = TOP).
-            unsafe {
-                self.gl
-                    .bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.master_fbo.fbo));
-                self.gl
-                    .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(ping.fbo));
-                self.gl.blit_framebuffer(
-                    0,
-                    0,
-                    self.render_w as i32,
-                    self.render_h as i32,
-                    0,
-                    ping.height as i32,
-                    ping.width as i32,
-                    0,
-                    glow::COLOR_BUFFER_BIT,
-                    glow::LINEAR,
-                );
-                self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ping.fbo));
+            if fullscreen {
+                // Fullscreen passthrough layers start from a Y-flipped copy of Master Scene FBO (row 0 = TOP).
+                unsafe {
+                    self.gl
+                        .bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.master_fbo.fbo));
+                    self.gl
+                        .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(ping.fbo));
+                    self.gl.blit_framebuffer(
+                        0,
+                        0,
+                        self.render_w as i32,
+                        self.render_h as i32,
+                        0,
+                        ping.height as i32,
+                        ping.width as i32,
+                        0,
+                        glow::COLOR_BUFFER_BIT,
+                        glow::LINEAR,
+                    );
+                    self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ping.fbo));
+                }
+            } else {
+                // Partial-region composelayer captures its exact screen-space region into `ping`.
+                self.capture_master_region_to_fbo(ping, vp * quad_model);
+                unsafe {
+                    self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ping.fbo));
+                    self.gl.viewport(0, 0, ping.width as i32, ping.height as i32);
+                }
             }
         } else {
             let half_w = size.x.max(1.0) * 0.5;
@@ -2179,15 +2582,25 @@ impl SceneRenderer {
         }
 
         // Run all visible effects sequentially on `ping`
-        ping = self.run_effects_on_fbo(
-            layer_idx,
-            ping,
-            size,
-            &eff_vis_list,
-            &eff_uniforms_list,
-            color4,
-            audio,
-        );
+        if has_visible_effects {
+            ping = self.run_effects_on_fbo(
+                layer_idx,
+                ping,
+                size,
+                vp,
+                world_mat,
+                quad_model,
+                &eff_vis_list,
+                &eff_uniforms_list,
+                color4,
+                audio,
+            );
+        }
+
+        // Save cross-layer composite snapshot if another layer depends on `_rt_imageLayerComposite_<id>_*`
+        if let Some(ref names) = capture_names {
+            self.store_composite_capture(names, ping);
+        }
 
         // Composite final effect output back onto master scene FBO
         unsafe {
@@ -2293,6 +2706,16 @@ impl SceneRenderer {
                     let h = self.render_h.max(1) as f32;
                     (t, Vec4::new(w, h, w, h), Vec4::new(1.0 / w, 1.0 / h, w, h), 0)
                 }
+                TexBinding::NamedFbo(n) => {
+                    if let Some(&f) = self.scene_composite_fbos.get(n) {
+                        let w = f.width.max(1) as f32;
+                        let h = f.height.max(1) as f32;
+                        (f.tex, Vec4::new(w, h, w, h), Vec4::new(1.0 / w, 1.0 / h, w, h), 0)
+                    } else {
+                        let fb = self.tex_store.get(self.tex_store.transparent);
+                        (fb.tex, fb.resolution_vec4(), fb.texel_vec4(), 0)
+                    }
+                }
                 _ => {
                     let fb = if slot == 0 {
                         self.tex_store.get(self.tex_store.white)
@@ -2378,6 +2801,10 @@ impl SceneRenderer {
         for (k, v) in &img_rt.constants {
             prog.set_shader_value(&self.gl, k, v);
         }
+        for (k, dv) in &img_rt.animated_constants {
+            let val = dv.resolve_at(&self.user_props, self.runtime_sec);
+            prog.set_shader_value(&self.gl, k, &val);
+        }
 
         // Draw geometry (puppet indexed mesh OR unit quad)
         unsafe {
@@ -2400,6 +2827,9 @@ impl SceneRenderer {
         layer_idx: usize,
         mut ping: Fbo,
         layer_size: Vec2,
+        vp: Mat4,
+        world_mat: Mat4,
+        quad_model: Mat4,
         eff_vis_list: &[bool],
         eff_uniforms_list: &[AHashMap<String, ScriptValue>],
         color4: Vec4,
@@ -2471,6 +2901,12 @@ impl SceneRenderer {
                         }
                     }
                 } else if let Ok(fbo) = self.fbo_pool.acquire(&self.gl, fw, fh, is_float) {
+                    // Always clear recycled FBOs from pool so stale pixels cannot bleed through!
+                    unsafe {
+                        self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo.fbo));
+                        self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                        self.gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
                     temp_fbos.insert(spec.name.clone(), fbo);
                 }
             }
@@ -2486,6 +2922,7 @@ impl SceneRenderer {
                     blending,
                     tex_bindings,
                     pass_consts,
+                    pass_anim_consts,
                     is_blur,
                 ) = {
                     let pass = match &self.layers[layer_idx].payload {
@@ -2501,6 +2938,7 @@ impl SceneRenderer {
                         pass.blending,
                         pass.textures.clone(),
                         pass.constants.clone(),
+                        pass.animated_constants.clone(),
                         pass.is_blur_or_bloom,
                     )
                 };
@@ -2539,6 +2977,7 @@ impl SceneRenderer {
                                 Some(n) => persistent
                                     .get(n)
                                     .or_else(|| temp_fbos.get(n))
+                                    .or_else(|| self.scene_composite_fbos.get(n))
                                     .copied()
                                     .unwrap_or(fallback),
                             }
@@ -2575,12 +3014,14 @@ impl SceneRenderer {
 
                 // Determine output target FBO (named FBO vs pooled pong FBO)
                 let mut pooled_pong: Option<Fbo> = None;
+                let mut clear_target = false;
                 let target_fbo = if let Some(ref tn) = tgt_name {
                     if tn == "previous" {
                         let Ok(p) = self.fbo_pool.acquire(&self.gl, ping.width, ping.height, ping.is_float) else {
                             continue;
                         };
                         pooled_pong = Some(p);
+                        clear_target = true;
                         p
                     } else {
                         let persistent = match &self.layers[layer_idx].payload {
@@ -2604,6 +3045,7 @@ impl SceneRenderer {
                             let Ok(f) = self.fbo_pool.acquire(&self.gl, pw, ph, false) else {
                                 continue;
                             };
+                            clear_target = true;
                             temp_fbos.insert(tn.clone(), f);
                             f
                         }
@@ -2613,14 +3055,30 @@ impl SceneRenderer {
                         continue;
                     };
                     pooled_pong = Some(p);
+                    clear_target = true;
                     p
                 };
+
+                // Use pixel-space quad [-w/2..+w/2, -h/2..+h/2] when the vertex shader consumes
+                // `g_ModelViewProjectionMatrix` (e.g. skew/perspective/clipping_mask/shine_combine),
+                // and NDC [-1..+1] `effect_quad_vao` when the shader writes `gl_Position = vec4(a_Position, 1.0)`
+                // directly (e.g. blur/shine/godrays downsample & gaussian passes)!
+                let uses_mvp = prog.has_uniform("g_ModelViewProjectionMatrix");
+                let qw = ping.width.max(1);
+                let qh = ping.height.max(1);
+                if uses_mvp {
+                    self.ensure_pixel_quad(qw, qh);
+                }
 
                 unsafe {
                     self.gl
                         .bind_framebuffer(glow::FRAMEBUFFER, Some(target_fbo.fbo));
                     self.gl
                         .viewport(0, 0, target_fbo.width as i32, target_fbo.height as i32);
+                    if clear_target {
+                        self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                        self.gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
                 }
 
                 prog.bind(&self.gl);
@@ -2646,7 +3104,11 @@ impl SceneRenderer {
                             )
                         }
                         TexBinding::NamedFbo(n) => {
-                            if let Some(&f) = persistent.get(n).or_else(|| temp_fbos.get(n)) {
+                            if let Some(&f) = persistent
+                                .get(n)
+                                .or_else(|| temp_fbos.get(n))
+                                .or_else(|| self.scene_composite_fbos.get(n))
+                            {
                                 let w = f.width.max(1) as f32;
                                 let h = f.height.max(1) as f32;
                                 (
@@ -2698,8 +3160,31 @@ impl SceneRenderer {
                     prog.set_vec4(&self.gl, TEX_TEXEL_NAMES[slot], texel);
                 }
 
-                // Set standard effect pass uniforms
-                prog.set_mat4(&self.gl, "g_ModelViewProjectionMatrix", &Mat4::IDENTITY);
+                // Set standard effect pass matrices & uniforms in pixel space [-w/2..+w/2, -h/2..+h/2]
+                let wf = qw as f32;
+                let hf = qh as f32;
+                let effect_proj = Mat4::orthographic_rh_gl(
+                    -wf * 0.5,
+                    wf * 0.5,
+                    hf * 0.5,
+                    -hf * 0.5,
+                    -10.0,
+                    10.0,
+                );
+                let effect_mvp = if uses_mvp {
+                    (vp * quad_model) * Mat4::from_scale(Vec3::new(1.0 / wf, 1.0 / hf, 1.0))
+                } else {
+                    (vp * quad_model) * Mat4::from_scale(Vec3::new(0.5, -0.5, 1.0))
+                };
+                prog.set_mat4(&self.gl, "g_ModelViewProjectionMatrix", &effect_proj);
+                prog.set_mat4(
+                    &self.gl,
+                    "g_ModelViewProjectionMatrixInverse",
+                    &effect_proj.inverse(),
+                );
+                prog.set_mat4(&self.gl, "g_EffectModelViewProjectionMatrix", &effect_mvp);
+                prog.set_mat4(&self.gl, "g_ModelMatrix", &world_mat);
+                prog.set_mat4(&self.gl, "g_ModelMatrixInverse", &world_mat.inverse());
                 prog.set_mat4(
                     &self.gl,
                     "g_EffectTextureProjectionMatrix",
@@ -2737,6 +3222,10 @@ impl SceneRenderer {
                 for (k, v) in &pass_consts {
                     prog.set_shader_value(&self.gl, k, v);
                 }
+                for (k, dv) in &pass_anim_consts {
+                    let val = dv.resolve_at(&self.user_props, self.runtime_sec);
+                    prog.set_shader_value(&self.gl, k, &val);
+                }
                 if let Some(script_unis) = eff_uniforms_list.get(ei) {
                     for (k, v) in script_unis {
                         prog.set_script_value(&self.gl, k, v);
@@ -2744,7 +3233,12 @@ impl SceneRenderer {
                 }
 
                 unsafe {
-                    self.gl.bind_vertex_array(Some(self.effect_quad_vao));
+                    let vao = if uses_mvp {
+                        self.pixel_quad_vao
+                    } else {
+                        self.effect_quad_vao
+                    };
+                    self.gl.bind_vertex_array(Some(vao));
                     self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
                     self.gl.bind_vertex_array(None);
                 }
@@ -2926,20 +3420,32 @@ impl SceneRenderer {
         audio: &AudioSpectrum,
     ) {
         let world_mat = self.layers[layer_idx].world_mat;
-        let (eff_vis_list, eff_uniforms_list) = {
+        let (eff_vis_list, eff_uniforms_list, dirty_effects) = {
             let st = self.script_engine.state();
             if let Some(sl) = st.layers.get(layer_idx) {
+                let dirty_fx = sl.dirty.contains(wpe_script::LayerDirtyFlags::EFFECTS)
+                    || sl.dirty.contains(wpe_script::LayerDirtyFlags::COLOR)
+                    || sl.dirty.contains(wpe_script::LayerDirtyFlags::ALPHA);
                 (
                     sl.effects.iter().map(|e| e.visible).collect::<Vec<_>>(),
                     sl.effects
                         .iter()
                         .map(|e| e.uniforms.clone())
                         .collect::<Vec<_>>(),
+                    dirty_fx,
                 )
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), false)
             }
         };
+
+        if dirty_effects {
+            if let LayerPayload::Text(ref mut text_rt) = self.layers[layer_idx].payload {
+                if let Some(old) = text_rt.baked_fbo.take() {
+                    self.fbo_pool.release(old);
+                }
+            }
+        }
 
         let (tex, quad_size, brightness, has_vis_eff, bake_once, has_baked, changed) = {
             let LayerPayload::Text(ref mut text_rt) = self.layers[layer_idx].payload else {
@@ -2989,7 +3495,22 @@ impl SceneRenderer {
             color.z * brightness,
             alpha,
         );
-        let quad_model = world_mat * Mat4::from_scale(Vec3::new(quad_size.x, quad_size.y, 1.0));
+        // Anchor text box according to WE horizontalalign/verticalalign:
+        // "left" -> [0..+w], "right" -> [-w..0], "center" -> [-w/2..+w/2]
+        // "top" -> [-h..0], "bottom" -> [0..+h], "center" -> [-h/2..+h/2] (Y-up ortho)
+        let ox = match halign.trim().to_ascii_lowercase().as_str() {
+            "left" => quad_size.x * 0.5,
+            "right" => -quad_size.x * 0.5,
+            _ => 0.0,
+        };
+        let oy = match valign.trim().to_ascii_lowercase().as_str() {
+            "top" => -quad_size.y * 0.5,
+            "bottom" => quad_size.y * 0.5,
+            _ => 0.0,
+        };
+        let quad_model = world_mat
+            * Mat4::from_translation(Vec3::new(ox, oy, 0.0))
+            * Mat4::from_scale(Vec3::new(quad_size.x, quad_size.y, 1.0));
 
         if has_vis_eff && bake_once && has_baked {
             let baked_tex = {
@@ -3002,7 +3523,7 @@ impl SceneRenderer {
             self.draw_textured_quad_to_master(
                 baked_tex,
                 vp * quad_model,
-                color4,
+                Vec4::new(brightness, brightness, brightness, alpha),
                 BlendMode::Translucent,
                 0,
             );
@@ -3073,6 +3594,9 @@ impl SceneRenderer {
             layer_idx,
             ping,
             quad_size,
+            vp,
+            world_mat,
+            quad_model,
             &eff_vis_list,
             &eff_uniforms_list,
             color4,
@@ -3253,6 +3777,9 @@ impl Drop for SceneRenderer {
         if let Some(bg) = self.bg_copy_fbo.take() {
             bg.destroy(&self.gl);
         }
+        for (_, fbo) in self.scene_composite_fbos.drain() {
+            fbo.destroy(&self.gl);
+        }
         self.tex_store.destroy_all(&self.gl);
         self.program_cache.destroy_all(&self.gl);
         self.builtin_quad.destroy(&self.gl);
@@ -3266,6 +3793,8 @@ impl Drop for SceneRenderer {
             self.gl.delete_buffer(self.unit_quad_vbo);
             self.gl.delete_vertex_array(self.effect_quad_vao);
             self.gl.delete_buffer(self.effect_quad_vbo);
+            self.gl.delete_vertex_array(self.pixel_quad_vao);
+            self.gl.delete_buffer(self.pixel_quad_vbo);
             self.gl.delete_vertex_array(self.empty_vao);
             for q in self.timer_queries.into_iter().flatten() {
                 self.gl.delete_query(q);
@@ -3358,6 +3887,21 @@ fn create_quad_vao(
     gl: &glow::Context,
     verts: &[QuadVertex; 6],
 ) -> Result<(glow::VertexArray, glow::Buffer)> {
+    create_quad_vao_with_usage(gl, verts, glow::STATIC_DRAW)
+}
+
+fn create_dynamic_quad_vao(
+    gl: &glow::Context,
+    verts: &[QuadVertex; 6],
+) -> Result<(glow::VertexArray, glow::Buffer)> {
+    create_quad_vao_with_usage(gl, verts, glow::DYNAMIC_DRAW)
+}
+
+fn create_quad_vao_with_usage(
+    gl: &glow::Context,
+    verts: &[QuadVertex; 6],
+    usage: u32,
+) -> Result<(glow::VertexArray, glow::Buffer)> {
     unsafe {
         let vao = gl
             .create_vertex_array()
@@ -3367,11 +3911,7 @@ fn create_quad_vao(
             .map_err(|e| anyhow!("create quad VBO failed: {e}"))?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-        gl.buffer_data_u8_slice(
-            glow::ARRAY_BUFFER,
-            bytemuck::cast_slice(verts),
-            glow::STATIC_DRAW,
-        );
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(verts), usage);
         let stride = std::mem::size_of::<QuadVertex>() as i32;
         gl.enable_vertex_attrib_array(ATTR_POSITION);
         gl.vertex_attrib_pointer_f32(ATTR_POSITION, 3, glow::FLOAT, false, stride, 0);
@@ -3381,6 +3921,26 @@ fn create_quad_vao(
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
         Ok((vao, vbo))
     }
+}
+
+fn is_shader_static_for_layer(
+    deps: &wpe_shader::ShaderDeps,
+    parallax_active_for_layer: bool,
+    mouse_active: bool,
+) -> bool {
+    !deps.reads_time
+        && !deps.reads_frametime
+        && !deps.reads_audio
+        && !deps.reads_bones
+        && !(deps.reads_parallax && parallax_active_for_layer)
+        && !(deps.reads_pointer && mouse_active)
+}
+
+fn parse_layer_composite_id(name: &str) -> Option<i32> {
+    let lower = name.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("_rt_imagelayercomposite_")?;
+    let id_part = rest.split('_').next()?;
+    id_part.parse::<i32>().ok()
 }
 
 fn bind_audio_uniforms(gl: &glow::Context, prog: &GlProgram, audio: &AudioSpectrum) {
@@ -3826,15 +4386,23 @@ fn load_image_layer(
             .iter()
             .any(|b| matches!(b, TexBinding::FullFrameBuffer));
 
+    let uses_composite_fbo = tex_bindings
+        .iter()
+        .any(|b| matches!(b, TexBinding::NamedFbo(n) if parse_layer_composite_id(n).is_some()));
+
     let has_animated_tex = tex_bindings.iter().any(|b| match *b {
         TexBinding::Asset(idx) => tex_store.get(idx).is_animated(),
         _ => false,
     });
 
-    // Resolve material constants
+    // Resolve material constants (and retain timeline-animated constants for per-frame evaluation)
     let mut constants = AHashMap::new();
+    let mut animated_constants = Vec::new();
     for (k, dv) in &mat_pass.constantshadervalues {
         constants.insert(k.clone(), dv.resolve(props));
+        if dv.has_animation() && !dv.is_scripted() {
+            animated_constants.push((k.clone(), dv.clone()));
+        }
     }
 
     // Compile attached effects
@@ -3864,6 +4432,7 @@ fn load_image_layer(
         using_fallback_shader,
         textures: tex_bindings,
         constants,
+        animated_constants,
         puppet: puppet_gpu,
         effects,
         bake_once: false,
@@ -3872,6 +4441,7 @@ fn load_image_layer(
         sprite_frame_idx: 0,
         has_animated_tex,
         has_blendmode_screen_read,
+        uses_composite_fbo,
     }
 }
 
@@ -3902,6 +4472,7 @@ fn load_object_effects(
         let eff_data = EffectData::load(resolver, &eff_norm).unwrap_or_default();
         let mut compiled_passes = Vec::with_capacity(eff_data.passes.len());
         let mut eff_uses_full_fb = false;
+        let mut eff_uses_composite_fbo = false;
         let mut eff_has_anim_tex = false;
 
         for (pi, ep) in eff_data.passes.iter().enumerate() {
@@ -3915,7 +4486,10 @@ fn load_object_effects(
                     blending: BlendMode::Normal,
                     textures: std::array::from_fn(|_| TexBinding::Unbound),
                     constants: AHashMap::new(),
-                    is_static: true,
+                    animated_constants: Vec::new(),
+                    has_animated_tex: false,
+                    uses_full_framebuffer: false,
+                    uses_composite_fbo: false,
                     is_blur_or_bloom: false,
                 });
                 continue;
@@ -3965,17 +4539,35 @@ fn load_object_effects(
 
             // Merge shader constants: material <- effect pass <- scene object pass override
             let mut constants = AHashMap::new();
+            let mut anim_const_map: AHashMap<String, DynamicVal<ShaderValue>> = AHashMap::new();
             for (k, dv) in &mat_pass.constantshadervalues {
                 constants.insert(k.clone(), dv.resolve(props));
+                if dv.has_animation() && !dv.is_scripted() {
+                    anim_const_map.insert(k.clone(), dv.clone());
+                } else {
+                    anim_const_map.remove(k);
+                }
             }
             for (k, dv) in &ep.constantshadervalues {
                 constants.insert(k.clone(), dv.resolve(props));
+                if dv.has_animation() && !dv.is_scripted() {
+                    anim_const_map.insert(k.clone(), dv.clone());
+                } else {
+                    anim_const_map.remove(k);
+                }
             }
             if let Some(o) = ov {
                 for (k, dv) in &o.constant_shader_values {
                     constants.insert(k.clone(), dv.resolve(props));
+                    if dv.has_animation() && !dv.is_scripted() {
+                        anim_const_map.insert(k.clone(), dv.clone());
+                    } else {
+                        anim_const_map.remove(k);
+                    }
                 }
             }
+            let animated_constants: Vec<(String, DynamicVal<ShaderValue>)> =
+                anim_const_map.into_iter().collect();
 
             let prog = if !mat_pass.shader.is_empty() {
                 compile_we_shader(
@@ -4000,16 +4592,20 @@ fn load_object_effects(
             let uses_fb = tex_bindings
                 .iter()
                 .any(|b| matches!(b, TexBinding::FullFrameBuffer));
+            let uses_comp = tex_bindings.iter().any(|b| {
+                matches!(b, TexBinding::NamedFbo(n) if parse_layer_composite_id(n).is_some())
+            });
             let has_anim = tex_bindings.iter().any(|b| match *b {
                 TexBinding::Asset(idx) => tex_store.get(idx).is_animated(),
                 _ => false,
             });
-            let (is_static, is_blur) = prog
+            let is_blur = prog
                 .as_ref()
-                .map(|p| (p.deps.is_static(), p.deps.is_blur_or_bloom))
-                .unwrap_or((true, false));
+                .map(|p| p.deps.is_blur_or_bloom)
+                .unwrap_or(false);
 
             eff_uses_full_fb |= uses_fb;
+            eff_uses_composite_fbo |= uses_comp;
             eff_has_anim_tex |= has_anim;
 
             compiled_passes.push(CompiledEffectPass {
@@ -4020,7 +4616,10 @@ fn load_object_effects(
                 blending: BlendMode::from_str(&mat_pass.blending),
                 textures: tex_bindings,
                 constants,
-                is_static: is_static && !has_anim && !uses_fb,
+                animated_constants,
+                has_animated_tex: has_anim,
+                uses_full_framebuffer: uses_fb,
+                uses_composite_fbo: uses_comp,
                 is_blur_or_bloom: is_blur,
             });
         }
@@ -4038,6 +4637,7 @@ fn load_object_effects(
             passes: compiled_passes,
             persistent_fbos: AHashMap::new(),
             uses_full_framebuffer: eff_uses_full_fb,
+            uses_composite_fbo: eff_uses_composite_fbo,
             has_animated_tex: eff_has_anim_tex,
         });
     }

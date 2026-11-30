@@ -17,7 +17,7 @@ pub use scene::{
     AnimationLayer, DynamicVal, FromWeValue, ImageObject, ObjectEffect, ObjectEffectPassOverride,
     ObjectKind, OrthogonalProjection, ParticleInstanceOverride, ParticleObject, SceneCamera,
     SceneData, SceneGeneral, SceneObject, ScriptBinding, ShaderValue, SoundObject, TextObject,
-    UserBinding,
+    TimelineAnim, TimelineKeyframe, UserBinding,
 };
 pub use tex::{SpriteFrame, TexFile, TexFlags, TexFormat, TexMipmap, TexPayload};
 
@@ -143,6 +143,94 @@ mod tests {
         assert_eq!(
             v_script.script.as_ref().unwrap().properties.get("use24h"),
             Some(&serde_json::json!(true))
+        );
+    }
+
+    #[test]
+    fn test_timeline_animation_sampling() {
+        let props = UserProperties::default();
+
+        // "single" mode (clamped at length, e.g., Nemvira Doll 5s intro fade)
+        let v_single = DynamicVal::<f32>::parse_json(
+            Some(&serde_json::json!({
+                "value": 1.0,
+                "animation": {
+                    "c0": [
+                        {"frame": 150, "value": 0.0},
+                        {"frame": 0, "value": 1.0},
+                        {"frame": 90, "value": 1.0}
+                    ],
+                    "options": {"fps": 30, "length": 150, "mode": "single"}
+                }
+            })),
+            1.0,
+        );
+        assert!(v_single.has_animation());
+        assert!((v_single.resolve_at(&props, 0.0) - 1.0).abs() < 1e-4);
+        assert!((v_single.resolve_at(&props, 3.0) - 1.0).abs() < 1e-4);
+        assert!((v_single.resolve_at(&props, 4.0) - 0.5).abs() < 1e-4);
+        assert!((v_single.resolve_at(&props, 5.0) - 0.0).abs() < 1e-4);
+        assert!((v_single.resolve_at(&props, 12.0) - 0.0).abs() < 1e-4);
+
+        // "loop" mode
+        let v_loop = DynamicVal::<f32>::parse_json(
+            Some(&serde_json::json!({
+                "animation": {
+                    "c0": [{"frame": 0, "value": 0.0}, {"frame": 30, "value": 10.0}],
+                    "options": {"fps": 30, "length": 30, "mode": "loop"}
+                }
+            })),
+            0.0,
+        );
+        assert!((v_loop.resolve_at(&props, 0.5) - 5.0).abs() < 1e-4);
+        assert!((v_loop.resolve_at(&props, 1.5) - 5.0).abs() < 1e-4);
+
+        // "mirror" mode
+        let v_mirror = DynamicVal::<f32>::parse_json(
+            Some(&serde_json::json!({
+                "animation": {
+                    "c0": [{"frame": 0, "value": 0.0}, {"frame": 30, "value": 10.0}],
+                    "options": {"fps": 30, "length": 30, "mode": "mirror"}
+                }
+            })),
+            0.0,
+        );
+        assert!((v_mirror.resolve_at(&props, 0.5) - 5.0).abs() < 1e-4);
+        assert!((v_mirror.resolve_at(&props, 1.0) - 10.0).abs() < 1e-4);
+        assert!((v_mirror.resolve_at(&props, 1.25) - 7.5).abs() < 1e-4);
+        assert!((v_mirror.resolve_at(&props, 2.0) - 0.0).abs() < 1e-4);
+
+        // Multi-channel Vec2 + Vec3 + relative offset + ShaderValue
+        let v_vec3_rel = DynamicVal::<glam::Vec3>::parse_json(
+            Some(&serde_json::json!({
+                "value": "100 200 0",
+                "animation": {
+                    "relative": true,
+                    "c0": [{"frame": 0, "value": 10}, {"frame": 60, "value": 30}],
+                    "c1": [{"frame": 0, "value": -20}, {"frame": 60, "value": 20}],
+                    "c2": [{"frame": 0, "value": 0}, {"frame": 60, "value": 0}],
+                    "options": {"fps": 60, "length": 60, "mode": "single"}
+                }
+            })),
+            glam::Vec3::ZERO,
+        );
+        let p_mid = v_vec3_rel.resolve_at(&props, 0.5);
+        assert!((p_mid - glam::Vec3::new(120.0, 200.0, 0.0)).length() < 1e-3);
+
+        let v_sv = DynamicVal::<ShaderValue>::parse_json(
+            Some(&serde_json::json!({
+                "value": "1 1",
+                "animation": {
+                    "c0": [{"frame": 0, "value": 1.0}, {"frame": 30, "value": 0.0}],
+                    "c1": [{"frame": 0, "value": 2.0}, {"frame": 30, "value": 0.0}],
+                    "options": {"fps": 30, "length": 30, "mode": "single"}
+                }
+            })),
+            ShaderValue::Float(0.0),
+        );
+        assert_eq!(
+            v_sv.resolve_at(&props, 0.5),
+            ShaderValue::Vec2(glam::Vec2::new(0.5, 1.0))
         );
     }
 

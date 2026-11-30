@@ -151,4 +151,81 @@ fn test_headless_render_key_workshop_scenes() {
             b.variance
         );
     }
+
+    // Verify property timeline keyframe animations fade out intro black overlays on
+    // 3657441242 (Nemvira Doll, 5s intro) and 3796026374 (The Winter Nothingness, 16s intro).
+    let timeline_scenes: [(&str, &str, u32); 2] = [
+        ("3657441242", "nemvira_doll_post_intro", 60),     // 60 * 0.1s = 6.0s (> 5.0s intro)
+        ("3796026374", "winter_nothingness_post_intro", 170), // 170 * 0.1s = 17.0s (> 16.0s intro)
+    ];
+
+    for (wid, label, steps) in timeline_scenes {
+        let proj_dir = workshop.join(wid);
+        if !proj_dir.is_dir() {
+            continue;
+        }
+        let project = ProjectInfo::load(wid, &workshop, &[])
+            .unwrap_or_else(|e| panic!("failed loading project {wid} ({label}): {e:#}"));
+        let resolver = AssetResolver::new(
+            project.root_dir.clone(),
+            project.preset_dir.clone(),
+            assets.clone(),
+        )
+        .unwrap_or_else(|e| panic!("failed creating AssetResolver for {wid}: {e:#}"));
+
+        let perf = PerfConfig::default();
+        let opts = RenderOptions {
+            silent: true,
+            disable_particles: false,
+            disable_mouse: false,
+            disable_parallax: false,
+            prefer_vaapi: true,
+        };
+
+        let mut renderer = SceneRenderer::load(gl.clone(), &project, &resolver, perf, 1280, 720, opts)
+            .unwrap_or_else(|e| panic!("failed loading SceneRenderer for {wid} ({label}): {e:#}"));
+
+        for _ in 0..steps {
+            renderer
+                .update_and_render(0.1, Vec2::splat(0.5))
+                .unwrap_or_else(|e| panic!("render frame failed for {wid}: {e:#}"));
+        }
+
+        let stats = renderer.stats();
+        let (rw, rh) = renderer.render_size();
+        let rgba = renderer.read_master_rgba();
+        let out_png = out_dir.join(format!("{wid}_{label}.png"));
+        let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_raw(rw, rh, rgba.clone()).expect("build RgbaImage");
+        img_buf
+            .save(&out_png)
+            .unwrap_or_else(|e| panic!("failed saving {}: {e}", out_png.display()));
+
+        let b = analyze_rgba(&rgba);
+        eprintln!(
+            "[TIMELINE OK] {wid} ({label}): {}x{} | draw_calls={} effect_passes={} baked_static_layers={} shader_errors={} | mean={:.2} var={:.2} non_black={:.1}% -> {}",
+            rw,
+            rh,
+            stats.draw_calls,
+            stats.effect_passes,
+            stats.baked_static_layers,
+            stats.shader_errors,
+            b.mean,
+            b.variance,
+            b.non_black_ratio * 100.0,
+            out_png.display()
+        );
+
+        assert_eq!(stats.shader_errors, 0, "{wid}: shader errors");
+        assert!(
+            b.mean > 5.0,
+            "{wid} ({label}): still black after timeline intro (mean={:.2})",
+            b.mean
+        );
+        assert!(
+            b.variance > 10.0,
+            "{wid} ({label}): flat variance after timeline intro (var={:.2})",
+            b.variance
+        );
+    }
 }

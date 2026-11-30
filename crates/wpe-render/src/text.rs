@@ -341,16 +341,22 @@ impl TextRenderer {
             }
         }
 
+        // In Wallpaper Engine, `padding` is external canvas padding around `size` for glow/shadow
+        // effects; when an explicit `target_w`/`target_h` box is given, do NOT inset text inside it
+        // (otherwise e.g. a 56px wide left-aligned header with padding=32 loses 32px and clips!).
+        let inner_pad_x = if target_w > 0 { 0.0 } else { pad };
+        let inner_pad_y = if target_h > 0 { 0.0 } else { pad };
+
         let start_y = match valign.to_ascii_lowercase().as_str() {
-            "top" => pad,
-            "bottom" => ((tex_h as f32) - pad - total_text_h).max(0.0),
+            "top" => inner_pad_y,
+            "bottom" => ((tex_h as f32) - inner_pad_y - total_text_h).max(0.0),
             _ => (((tex_h as f32) - total_text_h) * 0.5).max(0.0),
         };
 
         for (line_idx, (line_w, glyphs)) in laid_lines.into_iter().enumerate() {
             let start_x = match halign.to_ascii_lowercase().as_str() {
-                "left" => pad,
-                "right" => ((tex_w as f32) - pad - line_w).max(0.0),
+                "left" => inner_pad_x,
+                "right" => ((tex_w as f32) - inner_pad_x - line_w).max(0.0),
                 _ => (((tex_w as f32) - line_w) * 0.5).max(0.0),
             };
             let line_y = start_y + (line_idx as f32) * line_height;

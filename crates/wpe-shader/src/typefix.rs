@@ -1889,8 +1889,30 @@ impl<'a> TypeFixer<'a> {
                     );
                 }
             } else if matches!(op, "+=" | "-=" | "*=" | "/=") {
-                // Compound assignment `vec2 *= vec4` -> `vec2 *= (vec4).xy`
-                if let (Some(lw), Some(rw)) = (lhs_ty.float_vec_width(), rhs_ty.float_vec_width()) {
+                if assign + 1 < end && rhs_ty == GlslType::Bool {
+                    // GLSL 450 rejects arithmetic compound assignments with a boolean RHS
+                    // (e.g. `shapeCoord.x += a - b < 0.0;`, `bar *= a > 0.0 && b < 1.0;`).
+                    let cast = match lhs_ty {
+                        GlslType::Int
+                        | GlslType::Ivec2
+                        | GlslType::Ivec3
+                        | GlslType::Ivec4 => "int(",
+                        GlslType::Uint
+                        | GlslType::Uvec2
+                        | GlslType::Uvec3
+                        | GlslType::Uvec4 => "uint(",
+                        _ => "float(",
+                    };
+                    self.wrap_span(
+                        self.toks[assign + 1].start,
+                        self.toks[end - 1].end,
+                        cast,
+                        ")",
+                    );
+                } else if let (Some(lw), Some(rw)) =
+                    (lhs_ty.float_vec_width(), rhs_ty.float_vec_width())
+                {
+                    // Compound assignment `vec2 *= vec4` -> `vec2 *= (vec4).xy`
                     if rw > lw && assign + 1 < end {
                         self.coerce_span(
                             self.toks[assign + 1].start,
@@ -1973,8 +1995,13 @@ impl<'a> TypeFixer<'a> {
             return (if aty != GlslType::Unknown { aty } else { bty }, false);
         }
 
-        // 4. Logical OR / AND
+        // 4. Logical OR / XOR / AND
         if let Some(op_idx) = find_top_level_op_rtl(self.toks, start, end, &["||"]) {
+            let _ = self.analyze_expr(start, op_idx);
+            let _ = self.analyze_expr(op_idx + 1, end);
+            return (GlslType::Bool, false);
+        }
+        if let Some(op_idx) = find_top_level_op_rtl(self.toks, start, end, &["^^"]) {
             let _ = self.analyze_expr(start, op_idx);
             let _ = self.analyze_expr(op_idx + 1, end);
             return (GlslType::Bool, false);
@@ -2889,4 +2916,72 @@ fn find_top_level_ternary(toks: &[Token], start: usize, end: usize) -> Option<(u
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compound_assign_wraps_bool_rhs_in_float() {
+        let src = r#"
+void main() {
+    vec2 shapeCoord = vec2(0.5);
+    float endAngle = 0.2;
+    float startAngle = 0.8;
+    float bar = 1.0;
+    float x = 0.0;
+    float a = 1.0;
+    float b = 2.0;
+    bool flag = true;
+    int count = 0;
+
+    x += a - b < 0.0;
+    bar *= a > 0.0 && b < 1.0;
+    shapeCoord.x += endAngle - startAngle < 0.0;
+    bar *= shapeCoord.x > 0.0 && shapeCoord.x * sign(endAngle - startAngle) < 1.0;
+    x -= flag;
+    x /= a == b || a != 0.0;
+    count += a < b;
+    x += a < 0.0 ? 1.0 : 2.0;
+}
+"#;
+        let globals = AHashMap::new();
+        let fixed = fix_hlsl_type_mismatches(src, &globals);
+
+        assert!(
+            fixed.contains("x += float(a - b < 0.0);"),
+            "expected float cast on relational +=, got:\n{fixed}"
+        );
+        assert!(
+            fixed.contains("bar *= float(a > 0.0 && b < 1.0);"),
+            "expected float cast on logical *=, got:\n{fixed}"
+        );
+        assert!(
+            fixed.contains("shapeCoord.x += float(endAngle - startAngle < 0.0);"),
+            "expected float cast on swizzled +=, got:\n{fixed}"
+        );
+        assert!(
+            fixed.contains(
+                "bar *= float(shapeCoord.x > 0.0 && shapeCoord.x * sign(endAngle - startAngle) < 1.0);"
+            ),
+            "expected float cast on Simple_Audio_Bars *=, got:\n{fixed}"
+        );
+        assert!(
+            fixed.contains("x -= float(flag);"),
+            "expected float cast on bool var -=, got:\n{fixed}"
+        );
+        assert!(
+            fixed.contains("x /= float(a == b || a != 0.0);"),
+            "expected float cast on equality/or /=, got:\n{fixed}"
+        );
+        assert!(
+            fixed.contains("count += int(a < b);"),
+            "expected int cast on int += bool, got:\n{fixed}"
+        );
+        assert!(
+            fixed.contains("x += a < 0.0 ? 1.0 : 2.0;"),
+            "ternary returning float must not be wrapped as bool, got:\n{fixed}"
+        );
+    }
 }

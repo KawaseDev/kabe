@@ -48,7 +48,6 @@ impl ProjectInfo {
 
         // Check if this is a Preset wallpaper (has "dependency" + "preset")!
         if let Some(dep_id) = json.get("dependency").and_then(|d| d.as_str()) {
-            let dep_dir = workshop_dir.join(dep_id);
             let mut base = Self::load(dep_id, workshop_dir, &[])
                 .with_context(|| format!("preset {id_or_path} failed to load dependency {dep_id}"))?;
             if let Some(title) = json.get("title").and_then(|t| t.as_str()) {

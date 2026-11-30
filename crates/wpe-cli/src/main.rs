@@ -725,10 +725,18 @@ fn verify_single_scene(
             renderer.update_and_render(1.0 / 30.0, Vec2::splat(0.5))?;
         }
 
-        let stats = renderer.stats();
         let (rw, rh) = renderer.render_size();
-        let rgba = renderer.read_master_rgba();
-        let metrics = analyze_rgba(&rgba);
+        let mut rgba = renderer.read_master_rgba();
+        let mut metrics = analyze_rgba(&rgba);
+        // Handle scenes with a black intro fade-in curve (e.g. 5s–16s timeline alpha fade).
+        if metrics.non_black_pct < 0.1 {
+            for _ in 0..200 {
+                renderer.update_and_render(0.1, Vec2::splat(0.5))?;
+            }
+            rgba = renderer.read_master_rgba();
+            metrics = analyze_rgba(&rgba);
+        }
+        let stats = renderer.stats();
 
         if let Some(td) = thumb_dir {
             let out = td.join(format!("{}.png", project.id));

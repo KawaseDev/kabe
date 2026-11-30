@@ -1,0 +1,25 @@
+[package]
+name = "wpe-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "wpe-rs"
+path = "src/main.rs"
+
+[dependencies]
+wpe-core = { path = "../wpe-core" }
+wpe-formats = { path = "../wpe-formats" }
+wpe-shader = { path = "../wpe-shader" }
+wpe-script = { path = "../wpe-script" }
+wpe-particles = { path = "../wpe-particles" }
+wpe-video = { path = "../wpe-video" }
+wpe-render = { path = "../wpe-render" }
+wpe-wayland = { path = "../wpe-wayland" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+image.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+khronos-egl.workspace = true

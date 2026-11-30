@@ -1,0 +1,1668 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use image::{ImageBuffer, Rgba};
+use khronos_egl as egl;
+use tracing::{debug, error, info, warn};
+use tracing_subscriber::EnvFilter;
+use wpe_core::{
+    AssetResolver, ClampMode, CliArgs, MonitorBg, PerfConfig, ProjectInfo, PropertyType,
+    ScalingMode, Vec2, WallpaperKind, default_assets_dir, default_workshop_dir,
+};
+use wpe_render::{EglContext, RenderOptions, RenderStats, SceneRenderer};
+use wpe_video::{DecodedFrame, VideoDecoder};
+use wpe_wayland::{HyprlandTracker, MonitorRequest, OutputSurfaceInfo, SurfaceMode, WaylandApp};
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        let handler = handle_termination_signal as *const () as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .compact()
+        .try_init();
+}
+
+fn main() -> ExitCode {
+    init_logging();
+
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!("{err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let args = CliArgs::parse_from_env()?;
+    let workshop_dir = args
+        .workshop_dir
+        .clone()
+        .unwrap_or_else(default_workshop_dir);
+    let assets_dir = args.assets_dir.clone().unwrap_or_else(default_assets_dir);
+
+    if let Some(ref id) = args.list_properties {
+        return cmd_list_properties(id, &workshop_dir);
+    }
+
+    if let Some((ref id, ref out_path, frames)) = args.headless_render {
+        let cli_props = extract_global_set_properties();
+        return cmd_headless_render(
+            id,
+            out_path,
+            frames,
+            &workshop_dir,
+            &assets_dir,
+            &args,
+            &cli_props,
+        );
+    }
+
+    if args.verify_all {
+        return cmd_verify_all(&workshop_dir, &assets_dir, &args);
+    }
+
+    run_wayland_daemon(&args, &workshop_dir, &assets_dir)
+}
+
+/// Extract global `--set-property`, `--scaling`, `--clamp` when `--screen-root` was not used.
+fn extract_global_set_properties() -> Vec<(String, String)> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut props = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == "--set-property" {
+            if let Some(kv) = raw.get(i + 1) {
+                if let Some((k, v)) = kv.split_once('=') {
+                    props.push((k.to_string(), v.to_string()));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    props
+}
+
+fn extract_global_scaling_and_clamp() -> (ScalingMode, ClampMode) {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut scaling = ScalingMode::Fill;
+    let mut clamp = ClampMode::Clamp;
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--scaling" => {
+                if let Some(val) = raw.get(i + 1) {
+                    scaling = ScalingMode::parse(val);
+                }
+                i += 2;
+            }
+            "--clamp" => {
+                if let Some(val) = raw.get(i + 1) {
+                    clamp = ClampMode::parse(val);
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    (scaling, clamp)
+}
+
+// ============================================================================
+// 1. --list-properties <ID>
+// ============================================================================
+
+fn property_type_label(kind: &PropertyType) -> &str {
+    match kind {
+        PropertyType::Bool => "boolean",
+        PropertyType::Slider => "slider",
+        PropertyType::Color => "color",
+        PropertyType::Combo => "combolist",
+        PropertyType::Text => "text",
+        PropertyType::TextInput => "textinput",
+        PropertyType::File => "file",
+        PropertyType::Group => "group",
+        PropertyType::Unknown(s) if !s.is_empty() => s.as_str(),
+        PropertyType::Unknown(_) => "unknown",
+    }
+}
+
+fn format_properties_listing(project: &ProjectInfo) -> String {
+    let mut keys: Vec<&String> = project.properties.defs.keys().collect();
+    keys.sort();
+
+    let mut out = String::new();
+    for key in keys {
+        let Some(def) = project.properties.defs.get(key) else {
+            continue;
+        };
+        let value = project
+            .properties
+            .values
+            .get(key)
+            .unwrap_or(&def.default_value)
+            .as_string();
+        let kind_str = property_type_label(&def.kind);
+
+        out.push_str(&format!("{key} - {kind_str}\n"));
+        out.push_str(&format!("\tDescription: {}\n", def.text));
+        out.push_str(&format!("\tValue: {value}\n"));
+        if let (Some(min), Some(max)) = (def.min, def.max) {
+            out.push_str(&format!("\tMin: {min}\n\tMax: {max}\n"));
+        }
+    }
+    out
+}
+
+fn cmd_list_properties(id: &str, workshop_dir: &Path) -> Result<()> {
+    let project = ProjectInfo::load(id, workshop_dir, &[])?;
+    let listing = format_properties_listing(&project);
+    if listing.is_empty() {
+        println!(
+            "# No properties defined for {} ({})",
+            project.id, project.title
+        );
+    } else {
+        print!("{listing}");
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Image diagnostics & PNG saving helpers
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct ImageMetrics {
+    mean_brightness: f32,
+    non_black_pct: f32,
+}
+
+fn analyze_rgba(rgba: &[u8]) -> ImageMetrics {
+    let pixel_count = rgba.len() / 4;
+    if pixel_count == 0 {
+        return ImageMetrics {
+            mean_brightness: 0.0,
+            non_black_pct: 0.0,
+        };
+    }
+
+    let mut sum_luma = 0.0f64;
+    let mut non_black = 0usize;
+    for px in rgba.chunks_exact(4) {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        if r > 2 || g > 2 || b > 2 {
+            non_black += 1;
+        }
+        sum_luma += 0.2126 * (r as f64) + 0.7152 * (g as f64) + 0.0722 * (b as f64);
+    }
+
+    ImageMetrics {
+        mean_brightness: (sum_luma / pixel_count as f64) as f32,
+        non_black_pct: (non_black as f64 * 100.0 / pixel_count as f64) as f32,
+    }
+}
+
+fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, rgba)
+        .ok_or_else(|| anyhow!("RGBA buffer length mismatch for {width}x{height}"))?;
+    img.save(path)
+        .with_context(|| format!("failed to save PNG to {}", path.display()))?;
+    Ok(())
+}
+
+fn save_rgba_thumbnail(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+    }
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, rgba)
+        .ok_or_else(|| anyhow!("RGBA buffer length mismatch for {width}x{height}"))?;
+    let thumb = if width > 640 || height > 360 {
+        image::imageops::thumbnail(&img, 640, 360)
+    } else {
+        img
+    };
+    thumb
+        .save(path)
+        .with_context(|| format!("failed to save thumbnail PNG to {}", path.display()))?;
+    Ok(())
+}
+
+fn resolve_video_path(project: &ProjectInfo) -> Result<PathBuf> {
+    if let Some(p) = project.resolve_external_file(&project.file) {
+        return Ok(p);
+    }
+    if let Ok(rd) = std::fs::read_dir(&project.root_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                let lower = ext.to_ascii_lowercase();
+                if matches!(lower.as_str(), "mp4" | "webm" | "mkv" | "mov" | "avi") {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    bail!(
+        "video file `{}` not found in {}",
+        project.file,
+        project.root_dir.display()
+    )
+}
+
+// ============================================================================
+// 2. --headless-render <ID> <OUT.png> [FRAMES]
+// ============================================================================
+
+fn cmd_headless_render(
+    id: &str,
+    out_path: &Path,
+    frames: u32,
+    workshop_dir: &Path,
+    assets_dir: &Path,
+    args: &CliArgs,
+    cli_props: &[(String, String)],
+) -> Result<()> {
+    let frames = frames.max(1);
+    let project = ProjectInfo::load(id, workshop_dir, cli_props)?;
+    let kind_label = if project.preset_dir.is_some() {
+        "preset"
+    } else {
+        match project.kind {
+            WallpaperKind::Scene => "scene",
+            WallpaperKind::Video => "video",
+            WallpaperKind::Web => "web",
+            WallpaperKind::Application => "application",
+        }
+    };
+
+    match project.kind {
+        WallpaperKind::Video => {
+            let video_path = resolve_video_path(&project)?;
+            let mut dec = VideoDecoder::open_file(&video_path, true)?;
+            let vinfo = dec.info();
+
+            let mut last_frame: Option<(u32, u32, Vec<u8>, f64)> = None;
+            for _ in 0..frames {
+                last_frame = Some(dec.next_frame_rgba()?);
+            }
+            let (w, h, rgba, pts_sec) =
+                last_frame.ok_or_else(|| anyhow!("no video frames decoded"))?;
+            let metrics = analyze_rgba(&rgba);
+            save_rgba_png(out_path, w, h, rgba)?;
+
+            println!(
+                "Rendered video {} ({}) -> {} | {}x{} codec={} vaapi={} frames={} pts={:.3}s brightness={:.1} non_black={:.1}%",
+                project.id,
+                project.title,
+                out_path.display(),
+                w,
+                h,
+                vinfo.codec_name,
+                vinfo.hw_accel,
+                frames,
+                pts_sec,
+                metrics.mean_brightness,
+                metrics.non_black_pct
+            );
+            Ok(())
+        }
+        WallpaperKind::Scene => {
+            let egl = EglContext::new_headless().context("create headless EGL context")?;
+            let resolver = AssetResolver::new(
+                project.root_dir.clone(),
+                project.preset_dir.clone(),
+                assets_dir.to_path_buf(),
+            )?;
+
+            let opts = RenderOptions {
+                silent: true,
+                disable_particles: args.disable_particles,
+                disable_mouse: args.disable_mouse,
+                disable_parallax: args.disable_parallax,
+                prefer_vaapi: true,
+            };
+
+            let mut renderer = SceneRenderer::load(
+                egl.gl().clone(),
+                &project,
+                &resolver,
+                args.perf.clone(),
+                1280,
+                720,
+                opts,
+            )?;
+
+            let dt = 1.0 / 30.0;
+            for _ in 0..frames {
+                renderer.update_and_render(dt, Vec2::splat(0.5))?;
+            }
+
+            let stats: RenderStats = renderer.stats();
+            let (rw, rh) = renderer.render_size();
+            let rgba = renderer.read_master_rgba();
+            let metrics = analyze_rgba(&rgba);
+            save_rgba_png(out_path, rw, rh, rgba)?;
+
+            // Ensure SceneRenderer drops before EglContext.
+            drop(renderer);
+
+            println!(
+                "Rendered {} {} ({}) -> {} | {}x{} frames={} brightness={:.1} non_black={:.1}%",
+                kind_label,
+                project.id,
+                project.title,
+                out_path.display(),
+                rw,
+                rh,
+                frames,
+                metrics.mean_brightness,
+                metrics.non_black_pct
+            );
+            println!(
+                "RenderStats: draw_calls={} effect_passes={} baked_static_layers={} active_particles={} shader_errors={} gpu_time_ms={:.2} fbo_pool={} layers={}/{} effect_scale={:.2}",
+                stats.draw_calls,
+                stats.effect_passes,
+                stats.baked_static_layers,
+                stats.active_particles,
+                stats.shader_errors,
+                stats.gpu_time_ms,
+                stats.fbo_pool_count,
+                stats.visible_layers,
+                stats.total_layers,
+                stats.dynamic_effect_scale
+            );
+            Ok(())
+        }
+        WallpaperKind::Web | WallpaperKind::Application => {
+            bail!(
+                "wallpaper {} ({}) has unsupported kind `{:?}`",
+                project.id,
+                project.title,
+                project.kind
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 3. --verify-all
+// ============================================================================
+
+struct VerifyEntry {
+    id: String,
+    kind: &'static str,
+    status: &'static str,
+    details: String,
+    failure_reason: Option<String>,
+}
+
+fn cmd_verify_all(workshop_dir: &Path, assets_dir: &Path, args: &CliArgs) -> Result<()> {
+    let mut dirs: Vec<(String, PathBuf)> = std::fs::read_dir(workshop_dir)
+        .with_context(|| format!("failed to read workshop dir {}", workshop_dir.display()))?
+        .flatten()
+        .filter_map(|ent| {
+            let p = ent.path();
+            if p.is_dir() && p.join("project.json").is_file() {
+                let id = p.file_name()?.to_str()?.to_string();
+                Some((id, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let thumb_dir = std::env::var("WPE_VERIFY_OUT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(ref td) = thumb_dir {
+        std::fs::create_dir_all(td)
+            .with_context(|| format!("failed to create WPE_VERIFY_OUT dir {}", td.display()))?;
+    }
+
+    let egl = EglContext::new_headless().context("create shared headless EGL context")?;
+
+    let mut verify_perf = args.perf.clone();
+    verify_perf.max_render_height = verify_perf.max_render_height.min(720);
+
+    let mut results: Vec<VerifyEntry> = Vec::with_capacity(dirs.len());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let total_start = Instant::now();
+
+    println!(
+        "{:<12} {:<7} {:<5} {}",
+        "ID", "KIND", "STAT", "DETAILS"
+    );
+    println!("{}", "-".repeat(100));
+
+    for (id, _path) in &dirs {
+        let project = match ProjectInfo::load(id, workshop_dir, &[]) {
+            Ok(p) => p,
+            Err(err) => {
+                let reason = format!("project load failed: {err:#}");
+                let entry = VerifyEntry {
+                    id: id.clone(),
+                    kind: "error",
+                    status: "FAIL",
+                    details: reason.clone(),
+                    failure_reason: Some(reason),
+                };
+                println!(
+                    "{:<12} {:<7} {:<5} {}",
+                    entry.id, entry.kind, entry.status, entry.details
+                );
+                failed += 1;
+                results.push(entry);
+                continue;
+            }
+        };
+
+        let entry = match project.kind {
+            WallpaperKind::Video => verify_single_video(&project, thumb_dir.as_deref()),
+            WallpaperKind::Scene => {
+                verify_single_scene(&egl, &project, assets_dir, &verify_perf, args, thumb_dir.as_deref())
+            }
+            WallpaperKind::Web => VerifyEntry {
+                id: project.id.clone(),
+                kind: "web",
+                status: "SKIP",
+                details: format!("unsupported web wallpaper ({})", project.title),
+                failure_reason: None,
+            },
+            WallpaperKind::Application => VerifyEntry {
+                id: project.id.clone(),
+                kind: "app",
+                status: "SKIP",
+                details: format!("unsupported application wallpaper ({})", project.title),
+                failure_reason: None,
+            },
+        };
+
+        match entry.status {
+            "PASS" => passed += 1,
+            "FAIL" => failed += 1,
+            _ => skipped += 1,
+        }
+        println!(
+            "{:<12} {:<7} {:<5} {}",
+            entry.id, entry.kind, entry.status, entry.details
+        );
+        results.push(entry);
+    }
+
+    println!("{}", "-".repeat(100));
+    println!(
+        "Summary: total={} passed={} failed={} skipped={} elapsed={:.2}s",
+        results.len(),
+        passed,
+        failed,
+        skipped,
+        total_start.elapsed().as_secs_f32()
+    );
+
+    if failed > 0 {
+        println!("\nFailures ({failed}):");
+        for r in results.iter().filter(|r| r.status == "FAIL") {
+            if let Some(ref reason) = r.failure_reason {
+                println!("  - {} ({}): {}", r.id, r.kind, reason);
+            }
+        }
+        bail!("{failed} of {} wallpapers failed verification", results.len());
+    }
+
+    Ok(())
+}
+
+fn verify_single_video(project: &ProjectInfo, thumb_dir: Option<&Path>) -> VerifyEntry {
+    let run_check = || -> Result<(String, Option<String>)> {
+        let video_path = resolve_video_path(project)?;
+        let mut dec = VideoDecoder::open_file(&video_path, true)?;
+        let info = dec.info();
+
+        let mut dmabuf_ok = false;
+        let mut fourcc_str = String::from("-");
+        for _ in 0..2 {
+            match dec.next_frame_dmabuf()? {
+                DecodedFrame::DmaBuf(f) => {
+                    if !f.fds.is_empty() && !f.planes.is_empty() {
+                        dmabuf_ok = true;
+                        fourcc_str = f.fourcc_str();
+                    }
+                }
+                DecodedFrame::Rgba { .. } => {}
+            }
+        }
+
+        let (mut w, mut h, mut rgba, _pts) = dec.next_frame_rgba()?;
+        let mut metrics = analyze_rgba(&rgba);
+        // Handle videos with a brief black fade-in at frame 1..3.
+        if metrics.non_black_pct < 0.1 {
+            for _ in 0..10 {
+                let (fw, fh, frgba, _) = dec.next_frame_rgba()?;
+                let m = analyze_rgba(&frgba);
+                w = fw;
+                h = fh;
+                rgba = frgba;
+                metrics = m;
+                if metrics.non_black_pct >= 0.1 {
+                    break;
+                }
+            }
+        }
+
+        if let Some(td) = thumb_dir {
+            let out = td.join(format!("{}.png", project.id));
+            save_rgba_thumbnail(&out, w, h, rgba)?;
+        }
+
+        let details = format!(
+            "{}x{} {:.1}fps codec={} vaapi={} dmabuf={}({}) luma={:.1} non_black={:.1}%",
+            info.width,
+            info.height,
+            info.fps,
+            info.codec_name,
+            info.hw_accel,
+            dmabuf_ok,
+            fourcc_str,
+            metrics.mean_brightness,
+            metrics.non_black_pct
+        );
+
+        let mut fail_reasons = Vec::new();
+        if !info.hw_accel {
+            fail_reasons.push("VA-API hardware acceleration inactive".to_string());
+        }
+        if !dmabuf_ok {
+            fail_reasons.push("DMABUF export failed".to_string());
+        }
+        if metrics.non_black_pct < 0.1 {
+            fail_reasons.push(format!(
+                "frame appears black (non_black={:.2}%)",
+                metrics.non_black_pct
+            ));
+        }
+
+        let failure = if fail_reasons.is_empty() {
+            None
+        } else {
+            Some(fail_reasons.join("; "))
+        };
+        Ok((details, failure))
+    };
+
+    match run_check() {
+        Ok((details, None)) => VerifyEntry {
+            id: project.id.clone(),
+            kind: "video",
+            status: "PASS",
+            details,
+            failure_reason: None,
+        },
+        Ok((details, Some(reason))) => VerifyEntry {
+            id: project.id.clone(),
+            kind: "video",
+            status: "FAIL",
+            details,
+            failure_reason: Some(reason),
+        },
+        Err(err) => {
+            let reason = format!("{err:#}");
+            VerifyEntry {
+                id: project.id.clone(),
+                kind: "video",
+                status: "FAIL",
+                details: reason.clone(),
+                failure_reason: Some(reason),
+            }
+        }
+    }
+}
+
+fn verify_single_scene(
+    egl: &EglContext,
+    project: &ProjectInfo,
+    assets_dir: &Path,
+    perf: &PerfConfig,
+    args: &CliArgs,
+    thumb_dir: Option<&Path>,
+) -> VerifyEntry {
+    let kind = if project.preset_dir.is_some() {
+        "preset"
+    } else {
+        "scene"
+    };
+
+    let run_check = || -> Result<(String, Option<String>)> {
+        egl.make_current(None)?;
+        let resolver = AssetResolver::new(
+            project.root_dir.clone(),
+            project.preset_dir.clone(),
+            assets_dir.to_path_buf(),
+        )?;
+        let opts = RenderOptions {
+            silent: true,
+            disable_particles: args.disable_particles,
+            disable_mouse: args.disable_mouse,
+            disable_parallax: args.disable_parallax,
+            prefer_vaapi: true,
+        };
+
+        let mut renderer =
+            SceneRenderer::load(egl.gl().clone(), project, &resolver, perf.clone(), 1280, 720, opts)?;
+
+        for _ in 0..5 {
+            renderer.update_and_render(1.0 / 30.0, Vec2::splat(0.5))?;
+        }
+
+        let stats = renderer.stats();
+        let (rw, rh) = renderer.render_size();
+        let rgba = renderer.read_master_rgba();
+        let metrics = analyze_rgba(&rgba);
+
+        if let Some(td) = thumb_dir {
+            let out = td.join(format!("{}.png", project.id));
+            save_rgba_thumbnail(&out, rw, rh, rgba)?;
+        }
+
+        drop(renderer);
+
+        let details = format!(
+            "{}x{} layers={}/{} draws={} baked={} gpu={:.2}ms sh_err={} luma={:.1} non_black={:.1}%",
+            rw,
+            rh,
+            stats.visible_layers,
+            stats.total_layers,
+            stats.draw_calls,
+            stats.baked_static_layers,
+            stats.gpu_time_ms,
+            stats.shader_errors,
+            metrics.mean_brightness,
+            metrics.non_black_pct
+        );
+
+        let mut fail_reasons = Vec::new();
+        if stats.shader_errors > 0 {
+            fail_reasons.push(format!("{} shader error(s)", stats.shader_errors));
+        }
+        if metrics.non_black_pct < 0.1 {
+            fail_reasons.push(format!(
+                "rendered frame appears black (non_black={:.2}%)",
+                metrics.non_black_pct
+            ));
+        }
+        let failure = if fail_reasons.is_empty() {
+            None
+        } else {
+            Some(fail_reasons.join("; "))
+        };
+        Ok((details, failure))
+    };
+
+    match run_check() {
+        Ok((details, None)) => VerifyEntry {
+            id: project.id.clone(),
+            kind,
+            status: "PASS",
+            details,
+            failure_reason: None,
+        },
+        Ok((details, Some(reason))) => VerifyEntry {
+            id: project.id.clone(),
+            kind,
+            status: "FAIL",
+            details,
+            failure_reason: Some(reason),
+        },
+        Err(err) => {
+            let reason = format!("{err:#}");
+            VerifyEntry {
+                id: project.id.clone(),
+                kind,
+                status: "FAIL",
+                details: reason.clone(),
+                failure_reason: Some(reason),
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. Live Wayland Runtime Loop (Multi-Monitor Dedup + Zero-GL Video + Occlusion)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WallpaperKey {
+    id: String,
+    sorted_props: Vec<(String, String)>,
+}
+
+impl WallpaperKey {
+    fn new(id: &str, props: &[(String, String)]) -> Self {
+        // Last override wins for duplicate keys, stored sorted for canonical dedup.
+        let mut map = BTreeMap::new();
+        for (k, v) in props {
+            map.insert(k.clone(), v.clone());
+        }
+        Self {
+            id: id.to_string(),
+            sorted_props: map.into_iter().collect(),
+        }
+    }
+}
+
+struct MonitorTarget {
+    output_idx: usize,
+    output_name: String,
+    scaling: ScalingMode,
+    clamp: ClampMode,
+    egl_surface: Option<egl::Surface>,
+}
+
+struct VideoRuntime {
+    decoder: VideoDecoder,
+    video_fps: f64,
+    use_dmabuf: bool,
+    dmabuf_warned: bool,
+    frames_presented: u64,
+}
+
+struct SceneRuntime {
+    renderer: SceneRenderer,
+    frames_rendered: u64,
+}
+
+enum WallpaperRuntime {
+    Video(VideoRuntime),
+    Scene(SceneRuntime),
+}
+
+struct WallpaperInstance {
+    project: ProjectInfo,
+    targets: Vec<MonitorTarget>,
+    runtime: WallpaperRuntime,
+    next_frame_at: Instant,
+    last_tick_at: Instant,
+    last_present_at: Instant,
+    paused: bool,
+}
+
+struct ResolvedAssignment {
+    output_name: String,
+    scaling: ScalingMode,
+    clamp: ClampMode,
+    key: WallpaperKey,
+    project: ProjectInfo,
+    mode: SurfaceMode,
+}
+
+fn build_monitor_assignments(
+    args: &CliArgs,
+    workshop_dir: &Path,
+) -> Result<Vec<ResolvedAssignment>> {
+    let monitor_bgs: Vec<MonitorBg> = if !args.monitors.is_empty() {
+        args.monitors.clone()
+    } else if let Some(ref default_bg) = args.default_bg {
+        let (scaling, clamp) = extract_global_scaling_and_clamp();
+        let props = extract_global_set_properties();
+        vec![MonitorBg {
+            output_name: "*".to_string(),
+            background: default_bg.clone(),
+            scaling,
+            clamp,
+            properties: props,
+        }]
+    } else {
+        bail!("no wallpaper specified; pass --bg <ID|PATH> or --screen-root <OUTPUT> --bg <ID|PATH> (try --help)");
+    };
+
+    let mut assignments = Vec::with_capacity(monitor_bgs.len());
+    for m in monitor_bgs {
+        if m.background.is_empty() {
+            bail!(
+                "missing --bg wallpaper ID/path for monitor `{}`",
+                m.output_name
+            );
+        }
+        let project = ProjectInfo::load(&m.background, workshop_dir, &m.properties)
+            .with_context(|| format!("failed to load wallpaper `{}`", m.background))?;
+        let mode = match project.kind {
+            WallpaperKind::Video => SurfaceMode::DirectVideo,
+            WallpaperKind::Scene => SurfaceMode::EglScene,
+            other => {
+                bail!(
+                    "wallpaper {} ({}) has unsupported type `{:?}`",
+                    project.id,
+                    project.title,
+                    other
+                );
+            }
+        };
+        let key = WallpaperKey::new(&project.id, &m.properties);
+        assignments.push(ResolvedAssignment {
+            output_name: m.output_name,
+            scaling: m.scaling,
+            clamp: m.clamp,
+            key,
+            project,
+            mode,
+        });
+    }
+
+    Ok(assignments)
+}
+
+fn find_assignment_for_output<'a>(
+    assignments: &'a [ResolvedAssignment],
+    output_name: &str,
+) -> Option<&'a ResolvedAssignment> {
+    assignments
+        .iter()
+        .find(|a| a.output_name == output_name)
+        .or_else(|| {
+            assignments.iter().find(|a| {
+                a.output_name.is_empty()
+                    || a.output_name == "*"
+                    || a.output_name.eq_ignore_ascii_case("all")
+            })
+        })
+}
+
+fn compute_scene_render_size(
+    targets: &[MonitorTarget],
+    outputs: &[OutputSurfaceInfo],
+    max_render_height: u32,
+) -> (u32, u32) {
+    let mut best_w = 0u32;
+    let mut best_h = 0u32;
+    for t in targets {
+        if let Some(info) = outputs.get(t.output_idx) {
+            let w = if info.physical_width > 0 {
+                info.physical_width
+            } else {
+                info.width
+            };
+            let h = if info.physical_height > 0 {
+                info.physical_height
+            } else {
+                info.height
+            };
+            if h > best_h || (h == best_h && w > best_w) {
+                best_w = w;
+                best_h = h;
+            }
+        }
+    }
+    if best_w == 0 || best_h == 0 {
+        best_w = 1920;
+        best_h = 1080;
+    }
+
+    let max_h = max_render_height.max(360);
+    if best_h > max_h {
+        let scaled_w = ((best_w as f64) * (max_h as f64) / (best_h as f64)).round() as u32;
+        (scaled_w.max(2), max_h)
+    } else {
+        (best_w, best_h)
+    }
+}
+
+fn is_monitor_visible(
+    info: &OutputSurfaceInfo,
+    hypr: &HyprlandTracker,
+    perf: &PerfConfig,
+) -> bool {
+    if info.closed || !info.configured {
+        return false;
+    }
+    if perf.fullscreen_pause && hypr.is_occluded(&info.name) {
+        return false;
+    }
+    if perf.dpms_pause && (!info.dpms_on || !hypr.is_dpms_on(&info.name)) {
+        return false;
+    }
+    true
+}
+
+fn compute_normalized_pointer(
+    cursor: (f32, f32),
+    visible_indices: &[usize],
+    outputs: &[OutputSurfaceInfo],
+) -> Vec2 {
+    // Prefer the visible monitor containing the cursor; fallback to the first visible monitor.
+    let mut chosen = visible_indices.first().copied();
+    for &idx in visible_indices {
+        if let Some(m) = outputs.get(idx) {
+            let x0 = m.x as f32;
+            let y0 = m.y as f32;
+            let x1 = x0 + m.width as f32;
+            let y1 = y0 + m.height as f32;
+            if cursor.0 >= x0 && cursor.0 <= x1 && cursor.1 >= y0 && cursor.1 <= y1 {
+                chosen = Some(idx);
+                break;
+            }
+        }
+    }
+
+    if let Some(idx) = chosen {
+        if let Some(m) = outputs.get(idx) {
+            let (u, v) =
+                HyprlandTracker::normalized_cursor_for_rect(cursor, m.x, m.y, m.width, m.height);
+            return Vec2::new(u, v);
+        }
+    }
+    Vec2::splat(0.5)
+}
+
+fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) -> Result<()> {
+    install_signal_handlers();
+
+    let assignments = build_monitor_assignments(args, workshop_dir)?;
+    let requests: Vec<MonitorRequest> = assignments
+        .iter()
+        .map(|a| MonitorRequest {
+            output_name: a.output_name.clone(),
+            scaling: a.scaling,
+            mode: a.mode,
+        })
+        .collect();
+
+    let mut wayland = WaylandApp::connect(&requests, &args.layer)?;
+    let outputs_snapshot = wayland.outputs().to_vec();
+    if outputs_snapshot.is_empty() {
+        bail!("no Wayland output surfaces were created");
+    }
+
+    // Group connected outputs by deduplicated (project.id, sorted_properties) key.
+    let mut key_order: Vec<WallpaperKey> = Vec::new();
+    let mut groups: std::collections::HashMap<WallpaperKey, (ProjectInfo, Vec<MonitorTarget>)> =
+        std::collections::HashMap::new();
+
+    for (output_idx, out_info) in outputs_snapshot.iter().enumerate() {
+        let Some(assign) = find_assignment_for_output(&assignments, &out_info.name) else {
+            warn!(output = %out_info.name, "no wallpaper assignment matched output; skipping");
+            continue;
+        };
+
+        let entry = groups.entry(assign.key.clone()).or_insert_with(|| {
+            key_order.push(assign.key.clone());
+            (assign.project.clone(), Vec::new())
+        });
+        entry.1.push(MonitorTarget {
+            output_idx,
+            output_name: out_info.name.clone(),
+            scaling: assign.scaling,
+            clamp: assign.clamp,
+            egl_surface: None,
+        });
+    }
+
+    let needs_egl = groups
+        .values()
+        .any(|(proj, _)| proj.kind == WallpaperKind::Scene);
+
+    // Zero OpenGL context when ALL monitors play direct VA-API videos!
+    let egl_ctx: Option<EglContext> = if needs_egl {
+        Some(
+            EglContext::new_wayland(wayland.wl_display_ptr())
+                .context("initialize Wayland EGL context for scene wallpapers")?,
+        )
+    } else {
+        info!("all monitors are direct video; running with ZERO OpenGL context (0% 3D GPU)");
+        None
+    };
+
+    let render_opts = RenderOptions {
+        silent: args.silent,
+        disable_particles: args.disable_particles,
+        disable_mouse: args.disable_mouse,
+        disable_parallax: args.disable_parallax,
+        prefer_vaapi: true,
+    };
+
+    let now = Instant::now();
+    let mut instances: Vec<WallpaperInstance> = Vec::with_capacity(key_order.len());
+    let has_dmabuf = wayland.has_dmabuf();
+
+    for key in key_order {
+        let Some((project, mut targets)) = groups.remove(&key) else {
+            continue;
+        };
+        let target_names: Vec<String> = targets.iter().map(|t| t.output_name.clone()).collect();
+
+        match project.kind {
+            WallpaperKind::Video => {
+                let video_path = resolve_video_path(&project)?;
+                let decoder = VideoDecoder::open_file(&video_path, true)?;
+                let vinfo = decoder.info();
+                let video_fps = if vinfo.fps.is_finite() && vinfo.fps > 0.5 {
+                    vinfo.fps.min(240.0)
+                } else {
+                    30.0
+                };
+                info!(
+                    id = %project.id,
+                    monitors = ?target_names,
+                    size = %format!("{}x{}", vinfo.width, vinfo.height),
+                    fps = format_args!("{:.2}", video_fps),
+                    codec = %vinfo.codec_name,
+                    vaapi = vinfo.hw_accel,
+                    dmabuf = has_dmabuf && vinfo.hw_accel,
+                    "loaded deduplicated video wallpaper"
+                );
+                instances.push(WallpaperInstance {
+                    project,
+                    targets,
+                    runtime: WallpaperRuntime::Video(VideoRuntime {
+                        decoder,
+                        video_fps,
+                        use_dmabuf: has_dmabuf && vinfo.hw_accel,
+                        dmabuf_warned: false,
+                        frames_presented: 0,
+                    }),
+                    next_frame_at: now,
+                    last_tick_at: now,
+                    last_present_at: now,
+                    paused: false,
+                });
+            }
+            WallpaperKind::Scene => {
+                let egl = egl_ctx
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("internal error: missing EGL context for scene"))?;
+
+                for target in &mut targets {
+                    let egl_win_ptr = outputs_snapshot
+                        .get(target.output_idx)
+                        .and_then(|o| o.egl_window_ptr)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "missing wl_egl_window for scene monitor `{}`",
+                                target.output_name
+                            )
+                        })?;
+                    let surf = egl.create_window_surface(egl_win_ptr).with_context(|| {
+                        format!(
+                            "create EGL window surface for monitor `{}`",
+                            target.output_name
+                        )
+                    })?;
+                    target.egl_surface = Some(surf);
+                }
+
+                let (rw, rh) = compute_scene_render_size(
+                    &targets,
+                    &outputs_snapshot,
+                    args.perf.max_render_height,
+                );
+                egl.make_current(None)?;
+                let resolver = AssetResolver::new(
+                    project.root_dir.clone(),
+                    project.preset_dir.clone(),
+                    assets_dir.to_path_buf(),
+                )?;
+                let renderer = SceneRenderer::load(
+                    egl.gl().clone(),
+                    &project,
+                    &resolver,
+                    args.perf.clone(),
+                    rw,
+                    rh,
+                    render_opts.clone(),
+                )?;
+                let (actual_w, actual_h) = renderer.render_size();
+                info!(
+                    id = %project.id,
+                    monitors = ?target_names,
+                    render_size = %format!("{actual_w}x{actual_h}"),
+                    layers = renderer.stats().total_layers,
+                    "loaded deduplicated scene wallpaper"
+                );
+                instances.push(WallpaperInstance {
+                    project,
+                    targets,
+                    runtime: WallpaperRuntime::Scene(SceneRuntime {
+                        renderer,
+                        frames_rendered: 0,
+                    }),
+                    next_frame_at: now,
+                    last_tick_at: now,
+                    last_present_at: now,
+                    paused: false,
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let hypr = HyprlandTracker::connect(args.perf.fullscreen_pause);
+    debug!(
+        hyprland_ipc = hypr.is_available(),
+        fullscreen_pause = args.perf.fullscreen_pause,
+        dpms_pause = args.perf.dpms_pause,
+        fps_cap = args.perf.fps,
+        "entering Wayland runtime loop"
+    );
+
+    let max_fps = args.perf.fps.max(1) as f64;
+    let scene_frame_dur = Duration::from_secs_f64(1.0 / max_fps);
+    let min_video_frame_dur = scene_frame_dur;
+    let paused_poll_interval = Duration::from_millis(100);
+    let callback_wait_cap = Duration::from_millis(50);
+    let callback_stuck_timeout = Duration::from_millis(250);
+
+    let stats_period = args.stats_interval.map(|s| Duration::from_secs(s.max(1) as u64));
+    let mut last_stats_at = Instant::now();
+    let mut interval_frames: u64 = 0;
+
+    // Reusable per-tick scratch buffers to avoid allocations in the hot loop.
+    let mut visible_indices: Vec<usize> = Vec::with_capacity(outputs_snapshot.len());
+    let mut ready_targets: Vec<usize> = Vec::with_capacity(outputs_snapshot.len());
+
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        if let Err(err) = wayland.dispatch_pending() {
+            warn!(error = %err, "Wayland dispatch error; exiting");
+            break;
+        }
+        if wayland.any_closed() {
+            info!("Wayland layer surface closed by compositor; shutting down");
+            break;
+        }
+
+        let tick_now = Instant::now();
+        let mut any_scene_visible = false;
+        let mut active_monitors = 0usize;
+        let mut paused_monitors = 0usize;
+
+        // First quick pass: count visible monitors & check whether cursor polling is needed.
+        {
+            let outputs = wayland.outputs();
+            for inst in &instances {
+                let is_scene = matches!(inst.runtime, WallpaperRuntime::Scene(_));
+                for t in &inst.targets {
+                    if let Some(info) = outputs.get(t.output_idx) {
+                        if is_monitor_visible(info, &hypr, &args.perf) {
+                            active_monitors += 1;
+                            if is_scene {
+                                any_scene_visible = true;
+                            }
+                        } else {
+                            paused_monitors += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Poll cursor once per tick (rate-limited to 30Hz inside HyprlandTracker) ONLY if a scene is visible.
+        let cursor_pos = if any_scene_visible && !args.disable_mouse {
+            hypr.poll_cursor_pos()
+        } else {
+            (0.0, 0.0)
+        };
+
+        let mut earliest_deadline = tick_now + paused_poll_interval;
+
+        for inst in &mut instances {
+            visible_indices.clear();
+            ready_targets.clear();
+
+            {
+                let outputs = wayland.outputs();
+                let stuck_elapsed = tick_now.duration_since(inst.last_present_at) >= callback_stuck_timeout;
+                for (ti, target) in inst.targets.iter().enumerate() {
+                    if let Some(info) = outputs.get(target.output_idx) {
+                        if is_monitor_visible(info, &hypr, &args.perf) {
+                            visible_indices.push(target.output_idx);
+                            if info.frame_ready || stuck_elapsed {
+                                ready_targets.push(ti);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if visible_indices.is_empty() {
+                if !inst.paused {
+                    debug!(id = %inst.project.id, "all monitors occluded or DPMS off; pausing wallpaper");
+                    inst.paused = true;
+                }
+                inst.last_tick_at = tick_now;
+                inst.next_frame_at = tick_now + paused_poll_interval;
+                continue;
+            }
+
+            if inst.paused {
+                debug!(id = %inst.project.id, "monitor visible again; resuming wallpaper");
+                inst.paused = false;
+                inst.last_tick_at = tick_now;
+                inst.next_frame_at = tick_now;
+            }
+
+            if tick_now < inst.next_frame_at {
+                if inst.next_frame_at < earliest_deadline {
+                    earliest_deadline = inst.next_frame_at;
+                }
+                continue;
+            }
+
+            if ready_targets.is_empty() {
+                // Timer is due, waiting for compositor `wl_surface.frame` callback — DO NOT busy-spin.
+                let wait_cap = tick_now + callback_wait_cap;
+                if wait_cap < earliest_deadline {
+                    earliest_deadline = wait_cap;
+                }
+                continue;
+            }
+
+            match &mut inst.runtime {
+                WallpaperRuntime::Video(video) => {
+                    let frame_duration_sec = if video.use_dmabuf {
+                        match video.decoder.next_frame_dmabuf() {
+                            Ok(DecodedFrame::DmaBuf(dmabuf)) => {
+                                let dur = dmabuf.duration_sec;
+                                let mut dmabuf_failed = false;
+                                for &ti in &ready_targets {
+                                    let t = &inst.targets[ti];
+                                    if let Err(err) =
+                                        wayland.present_dmabuf(t.output_idx, &dmabuf, t.scaling)
+                                    {
+                                        if !video.dmabuf_warned {
+                                            warn!(
+                                                id = %inst.project.id,
+                                                output = %t.output_name,
+                                                error = %err,
+                                                "DMABUF presentation failed; falling back to wl_shm RGBA"
+                                            );
+                                            video.dmabuf_warned = true;
+                                        }
+                                        dmabuf_failed = true;
+                                        break;
+                                    }
+                                }
+                                if dmabuf_failed {
+                                    video.use_dmabuf = false;
+                                }
+                                dur
+                            }
+                            Ok(DecodedFrame::Rgba {
+                                width,
+                                height,
+                                data,
+                                duration_sec,
+                                ..
+                            }) => {
+                                for &ti in &ready_targets {
+                                    let t = &inst.targets[ti];
+                                    if let Err(err) = wayland.present_shm_rgba(
+                                        t.output_idx,
+                                        width,
+                                        height,
+                                        &data,
+                                        t.scaling,
+                                    ) {
+                                        warn!(
+                                            output = %t.output_name,
+                                            error = %err,
+                                            "wl_shm present failed"
+                                        );
+                                    }
+                                }
+                                duration_sec
+                            }
+                            Err(err) => {
+                                warn!(id = %inst.project.id, error = %err, "video decode error");
+                                1.0 / video.video_fps.max(1.0)
+                            }
+                        }
+                    } else {
+                        match video.decoder.next_frame_rgba() {
+                            Ok((w, h, rgba, _pts)) => {
+                                for &ti in &ready_targets {
+                                    let t = &inst.targets[ti];
+                                    if let Err(err) = wayland.present_shm_rgba(
+                                        t.output_idx,
+                                        w,
+                                        h,
+                                        &rgba,
+                                        t.scaling,
+                                    ) {
+                                        warn!(
+                                            output = %t.output_name,
+                                            error = %err,
+                                            "wl_shm present failed"
+                                        );
+                                    }
+                                }
+                                1.0 / video.video_fps.max(1.0)
+                            }
+                            Err(err) => {
+                                warn!(id = %inst.project.id, error = %err, "video RGBA decode error");
+                                1.0 / video.video_fps.max(1.0)
+                            }
+                        }
+                    };
+
+                    video.frames_presented += 1;
+                    interval_frames += 1;
+                    inst.last_present_at = tick_now;
+                    inst.last_tick_at = tick_now;
+
+                    let raw_dur = if frame_duration_sec.is_finite()
+                        && frame_duration_sec > 0.001
+                        && frame_duration_sec < 1.0
+                    {
+                        Duration::from_secs_f64(frame_duration_sec)
+                    } else {
+                        Duration::from_secs_f64(1.0 / video.video_fps.max(1.0))
+                    };
+                    let step = raw_dur.max(min_video_frame_dur);
+                    let candidate = inst.next_frame_at + step;
+                    inst.next_frame_at = if candidate <= tick_now {
+                        tick_now + step
+                    } else {
+                        candidate
+                    };
+                    if inst.next_frame_at < earliest_deadline {
+                        earliest_deadline = inst.next_frame_at;
+                    }
+                }
+                WallpaperRuntime::Scene(scene) => {
+                    let Some(ref egl) = egl_ctx else {
+                        continue;
+                    };
+                    let dt = tick_now
+                        .duration_since(inst.last_tick_at)
+                        .as_secs_f32()
+                        .clamp(1.0 / 240.0, 0.1);
+                    let ptr_norm = if args.disable_mouse {
+                        Vec2::splat(0.5)
+                    } else {
+                        compute_normalized_pointer(cursor_pos, &visible_indices, wayland.outputs())
+                    };
+
+                    // Render ONCE into the scene's master FBO (surfaceless).
+                    if let Err(err) = egl.make_current(None) {
+                        warn!(error = %err, "eglMakeCurrent(surfaceless) failed");
+                        continue;
+                    }
+                    if let Err(err) = scene.renderer.update_and_render(dt, ptr_norm) {
+                        warn!(id = %inst.project.id, error = %err, "scene update_and_render failed");
+                        continue;
+                    }
+
+                    // Blit the SAME master FBO texture onto every ready visible monitor!
+                    for &ti in &ready_targets {
+                        let t = &inst.targets[ti];
+                        let Some(egl_surf) = t.egl_surface else {
+                            continue;
+                        };
+                        let (phys_w, phys_h) = wayland
+                            .outputs()
+                            .get(t.output_idx)
+                            .map(|o| (o.physical_width.max(1), o.physical_height.max(1)))
+                            .unwrap_or((1920, 1080));
+
+                        if let Err(err) = egl.make_current(Some(egl_surf)) {
+                            warn!(output = %t.output_name, error = %err, "eglMakeCurrent(window) failed");
+                            continue;
+                        }
+                        scene
+                            .renderer
+                            .blit_to_screen(phys_w, phys_h, t.scaling, t.clamp);
+                        wayland.request_frame_callback(t.output_idx);
+                        if let Err(err) = egl.swap_buffers(egl_surf) {
+                            warn!(output = %t.output_name, error = %err, "eglSwapBuffers failed");
+                        }
+                    }
+
+                    let _ = egl.make_current(None);
+
+                    scene.frames_rendered += 1;
+                    interval_frames += 1;
+                    inst.last_present_at = tick_now;
+                    inst.last_tick_at = tick_now;
+
+                    let candidate = inst.next_frame_at + scene_frame_dur;
+                    inst.next_frame_at = if candidate <= tick_now {
+                        tick_now + scene_frame_dur
+                    } else {
+                        candidate
+                    };
+                    if inst.next_frame_at < earliest_deadline {
+                        earliest_deadline = inst.next_frame_at;
+                    }
+                }
+            }
+        }
+
+        // Periodic telemetry logging (`--stats <SEC>`)
+        if let Some(period) = stats_period {
+            let elapsed = tick_now.duration_since(last_stats_at);
+            if elapsed >= period {
+                let fps = (interval_frames as f64) / elapsed.as_secs_f64().max(0.001);
+                let mut detail_parts = Vec::with_capacity(instances.len());
+                for inst in &instances {
+                    let state_str = if inst.paused { "paused" } else { "active" };
+                    match &inst.runtime {
+                        WallpaperRuntime::Video(v) => {
+                            let path_str = if v.use_dmabuf { "dmabuf" } else { "shm" };
+                            detail_parts.push(format!(
+                                "video:{}({state_str},{path_str},frames={})",
+                                inst.project.id, v.frames_presented
+                            ));
+                        }
+                        WallpaperRuntime::Scene(s) => {
+                            let st = s.renderer.stats();
+                            detail_parts.push(format!(
+                                "scene:{}({state_str},gpu={:.2}ms,draws={},fx={},baked={},ptcl={},scale={:.2})",
+                                inst.project.id,
+                                st.gpu_time_ms,
+                                st.draw_calls,
+                                st.effect_passes,
+                                st.baked_static_layers,
+                                st.active_particles,
+                                st.dynamic_effect_scale
+                            ));
+                        }
+                    }
+                }
+                info!(
+                    "stats | fps={fps:.1} active_mons={active_monitors} paused_mons={paused_monitors} | {}",
+                    detail_parts.join(" ; ")
+                );
+                interval_frames = 0;
+                last_stats_at = tick_now;
+            }
+        }
+
+        if STOP_REQUESTED.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Zero busy-spin wait on Wayland fd until next deadline or compositor frame event.
+        if let Err(err) = wayland.wait_until(earliest_deadline) {
+            warn!(error = %err, "Wayland wait_until failed; exiting");
+            break;
+        }
+    }
+
+    info!("shutting down cleanly");
+
+    // Deterministic teardown order:
+    // 1. Destroy SceneRenderers & VideoDecoders while EglContext is still alive.
+    let mut egl_surfaces_to_destroy: Vec<egl::Surface> = Vec::new();
+    for inst in instances.drain(..) {
+        for t in inst.targets {
+            if let Some(s) = t.egl_surface {
+                egl_surfaces_to_destroy.push(s);
+            }
+        }
+        drop(inst.runtime);
+    }
+
+    // 2. Destroy EGL window surfaces before dropping EglContext and WaylandApp (WlEglSurface).
+    if let Some(ref egl) = egl_ctx {
+        let _ = egl.make_current(None);
+        for surf in egl_surfaces_to_destroy {
+            let _ = egl.destroy_surface(surf);
+        }
+    }
+    drop(egl_ctx);
+    drop(hypr);
+    drop(wayland);
+
+    Ok(())
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallpaper_key_canonicalizes_and_deduplicates_properties() {
+        let k1 = WallpaperKey::new(
+            "3509578940",
+            &[
+                ("b".into(), "2".into()),
+                ("a".into(), "1".into()),
+                ("b".into(), "3".into()),
+            ],
+        );
+        let k2 = WallpaperKey::new(
+            "3509578940",
+            &[("a".into(), "1".into()), ("b".into(), "3".into())],
+        );
+        assert_eq!(k1, k2);
+        assert_eq!(
+            k1.sorted_props,
+            vec![("a".into(), "1".into()), ("b".into(), "3".into())]
+        );
+    }
+
+    #[test]
+    fn analyze_rgba_metrics_accurate() {
+        // 2 black pixels + 2 white pixels => 50% non-black, mean brightness ~127.5
+        let buf = vec![
+            0, 0, 0, 255, // black
+            0, 0, 0, 255, // black
+            255, 255, 255, 255, // white
+            255, 255, 255, 255, // white
+        ];
+        let m = analyze_rgba(&buf);
+        assert!((m.non_black_pct - 50.0).abs() < 0.01);
+        assert!((m.mean_brightness - 127.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn list_properties_real_workshop_item() {
+        let workshop = default_workshop_dir();
+        let proj_dir = workshop.join("3470764447");
+        if !proj_dir.is_dir() {
+            return;
+        }
+        let proj = ProjectInfo::load("3470764447", &workshop, &[]).expect("load 3470764447");
+        let text = format_properties_listing(&proj);
+        assert!(!text.is_empty(), "expected non-empty property listing");
+        assert!(text.contains("Description:"));
+        assert!(text.contains("Value:"));
+    }
+
+    #[test]
+    fn render_size_clamps_preserving_aspect() {
+        let outputs = vec![
+            OutputSurfaceInfo {
+                name: "DP-2".into(),
+                width: 2560,
+                height: 1440,
+                physical_width: 3840,
+                physical_height: 2160,
+                x: 0,
+                y: 0,
+                scale: 1,
+                mode: SurfaceMode::EglScene,
+                scaling: ScalingMode::Fill,
+                egl_window_ptr: None,
+                configured: true,
+                frame_ready: true,
+                dpms_on: true,
+                closed: false,
+            },
+            OutputSurfaceInfo {
+                name: "HDMI-A-2".into(),
+                width: 1920,
+                height: 1080,
+                physical_width: 1920,
+                physical_height: 1080,
+                x: 2560,
+                y: 0,
+                scale: 1,
+                mode: SurfaceMode::EglScene,
+                scaling: ScalingMode::Fill,
+                egl_window_ptr: None,
+                configured: true,
+                frame_ready: true,
+                dpms_on: true,
+                closed: false,
+            },
+        ];
+        let targets = vec![
+            MonitorTarget {
+                output_idx: 0,
+                output_name: "DP-2".into(),
+                scaling: ScalingMode::Fill,
+                clamp: ClampMode::Clamp,
+                egl_surface: None,
+            },
+            MonitorTarget {
+                output_idx: 1,
+                output_name: "HDMI-A-2".into(),
+                scaling: ScalingMode::Fill,
+                clamp: ClampMode::Clamp,
+                egl_surface: None,
+            },
+        ];
+        assert_eq!(compute_scene_render_size(&targets, &outputs, 1440), (2560, 1440));
+        assert_eq!(compute_scene_render_size(&targets, &outputs, 1080), (1920, 1080));
+    }
+}

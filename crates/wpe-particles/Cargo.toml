@@ -1,0 +1,13 @@
+[package]
+name = "wpe-particles"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wpe-core = { path = "../wpe-core" }
+wpe-formats = { path = "../wpe-formats" }
+anyhow.workspace = true
+tracing.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+fastrand.workspace = true

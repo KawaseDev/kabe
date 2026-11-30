@@ -1,0 +1,16 @@
+[package]
+name = "wpe-video"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wpe-core = { path = "../wpe-core" }
+anyhow.workspace = true
+tracing.workspace = true
+libc.workspace = true
+libloading.workspace = true
+image.workspace = true
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"

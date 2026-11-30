@@ -1,0 +1,382 @@
+pub mod material;
+pub mod mdl;
+pub mod particle;
+pub mod scene;
+pub mod tex;
+
+pub use material::{EffectBind, EffectData, EffectFbo, EffectPass, MaterialData, MaterialPass, ModelData};
+pub use mdl::{
+    Bone, BoneTrs, ClipMode, MdlFile, PuppetAttachment, PuppetClip, PuppetVertex,
+    VFLAG_BLEND_INDICES, VFLAG_BLEND_WEIGHTS, VFLAG_NORMAL, VFLAG_POS, VFLAG_TANGENT, VFLAG_UV,
+};
+pub use particle::{
+    BoxRandomEmitter, ParticleChild, ParticleControlPoint, ParticleDef, ParticleEmitter,
+    ParticleInitializer, ParticleOperator, ParticleRenderer, SphereRandomEmitter,
+};
+pub use scene::{
+    AnimationLayer, DynamicVal, FromWeValue, ImageObject, ObjectEffect, ObjectEffectPassOverride,
+    ObjectKind, OrthogonalProjection, ParticleInstanceOverride, ParticleObject, SceneCamera,
+    SceneData, SceneGeneral, SceneObject, ScriptBinding, ShaderValue, SoundObject, TextObject,
+    UserBinding,
+};
+pub use tex::{SpriteFrame, TexFile, TexFlags, TexFormat, TexMipmap, TexPayload};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use wpe_core::{PkgArchive, UserPropValue, UserProperties, default_workshop_dir};
+
+    fn collect_workshop_files(
+        workshop_dir: &Path,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(workshop_dir) else {
+            return out;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+
+        for dir in dirs {
+            let wid = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("?")
+                .to_string();
+            let mut stack = vec![dir.clone()];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&cur) else {
+                    continue;
+                };
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ext == "pkg" {
+                        if let Ok(pkg) = PkgArchive::open(&p) {
+                            let mut names: Vec<String> =
+                                pkg.list_files().map(|s| s.to_string()).collect();
+                            names.sort();
+                            for name in names {
+                                if predicate(&name)
+                                    && let Some(bytes) = pkg.get(&name)
+                                {
+                                    out.push((format!("{wid}/{name}"), bytes.to_vec()));
+                                }
+                            }
+                        }
+                    } else {
+                        let rel = p
+                            .strip_prefix(&dir)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if predicate(&rel)
+                            && let Ok(bytes) = std::fs::read(&p)
+                        {
+                            out.push((format!("{wid}/{rel}"), bytes));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_dynamic_val_resolution() {
+        let mut props = UserProperties::default();
+        props
+            .values
+            .insert("show_fx".into(), UserPropValue::Bool(false));
+        props.values.insert("mode".into(), UserPropValue::Int(2));
+        props
+            .values
+            .insert("tint".into(), UserPropValue::Color(glam::Vec3::new(0.2, 0.4, 0.8)));
+
+        let v_bool = DynamicVal::<bool>::parse_json(
+            Some(&serde_json::json!({"user": "show_fx", "value": true})),
+            true,
+        );
+        assert!(!v_bool.resolve(&props));
+
+        let v_cond_true = DynamicVal::<bool>::parse_json(
+            Some(&serde_json::json!({"user": {"name": "mode", "condition": "2"}, "value": false})),
+            false,
+        );
+        assert!(v_cond_true.resolve(&props));
+
+        let v_cond_false = DynamicVal::<bool>::parse_json(
+            Some(&serde_json::json!({"user": {"name": "mode", "condition": "1"}, "value": true})),
+            true,
+        );
+        assert!(!v_cond_false.resolve(&props));
+
+        let v_color = DynamicVal::<glam::Vec3>::parse_json(
+            Some(&serde_json::json!({"user": "tint", "value": "1 1 1"})),
+            glam::Vec3::ONE,
+        );
+        assert_eq!(v_color.resolve(&props), glam::Vec3::new(0.2, 0.4, 0.8));
+
+        let v_script = DynamicVal::<String>::parse_json(
+            Some(&serde_json::json!({
+                "value": "00:00",
+                "script": "export function update() { return '12:34'; }",
+                "scriptproperties": {"use24h": true}
+            })),
+            String::new(),
+        );
+        assert!(v_script.is_scripted());
+        assert_eq!(v_script.resolve(&props), "00:00");
+        assert_eq!(
+            v_script.script.as_ref().unwrap().properties.get("use24h"),
+            Some(&serde_json::json!(true))
+        );
+    }
+
+    #[test]
+    fn test_parse_all_workshop_mdl_files() {
+        let workshop = default_workshop_dir();
+        if !workshop.is_dir() {
+            return;
+        }
+        let mdls = collect_workshop_files(&workshop, |name| {
+            name.to_ascii_lowercase().ends_with(".mdl")
+        });
+        assert_eq!(
+            mdls.len(),
+            43,
+            "expected 43 workshop .mdl files, found {}",
+            mdls.len()
+        );
+
+        let mut total_verts = 0usize;
+        let mut total_indices = 0usize;
+        let mut total_bones = 0usize;
+        let mut total_clips = 0usize;
+        let mut total_attachments = 0usize;
+        let mut failures = Vec::new();
+
+        for (name, bytes) in &mdls {
+            match MdlFile::parse(bytes) {
+                Ok(mdl) => {
+                    assert!(!mdl.vertices.is_empty(), "{name}: 0 vertices");
+                    assert!(!mdl.indices.is_empty(), "{name}: 0 indices");
+                    assert_eq!(mdl.indices.len() % 3, 0, "{name}: indices not multiple of 3");
+                    let vcount = mdl.vertices.len() as u16;
+                    for &idx in &mdl.indices {
+                        assert!(idx < vcount, "{name}: index {idx} >= vertex count {vcount}");
+                    }
+                    // Verify 1-zayac extra constraints track count
+                    if name.contains("1-zayac") {
+                        assert_eq!(mdl.bones.len(), 13);
+                        assert_eq!(mdl.num_extra_constraints, 2);
+                        assert_eq!(mdl.clips.len(), 1);
+                        assert_eq!(mdl.clips[0].tracks.len(), 15);
+                    }
+                    // Verify skinning evaluation works cleanly and produces finite matrices
+                    if !mdl.bones.is_empty() {
+                        let layers: Vec<(i32, f32, f32, f32)> = mdl
+                            .clips
+                            .iter()
+                            .take(2)
+                            .map(|c| (c.id as i32, 1.0, 1.0, 0.0))
+                            .collect();
+                        let mats = mdl.evaluate_skin_matrices(&layers, 0.5);
+                        assert_eq!(mats.len(), mdl.bones.len());
+                        for m in &mats {
+                            assert!(m.is_finite(), "{name}: non-finite skin matrix");
+                        }
+                    }
+                    total_verts += mdl.vertices.len();
+                    total_indices += mdl.indices.len();
+                    total_bones += mdl.bones.len();
+                    total_clips += mdl.clips.len();
+                    total_attachments += mdl.attachments.len();
+                }
+                Err(e) => failures.push(format!("{name}: {e:#}")),
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "MDL parse failures ({}/{}):\n{}",
+            failures.len(),
+            mdls.len(),
+            failures.join("\n")
+        );
+        eprintln!(
+            "MDL OK: {}/{} files | verts={total_verts} indices={total_indices} bones={total_bones} clips={total_clips} attachments={total_attachments}",
+            mdls.len(),
+            mdls.len()
+        );
+    }
+
+    #[test]
+    fn test_parse_all_workshop_tex_files() {
+        let workshop = default_workshop_dir();
+        if !workshop.is_dir() {
+            return;
+        }
+        let texs = collect_workshop_files(&workshop, |name| {
+            name.to_ascii_lowercase().ends_with(".tex")
+        });
+        assert_eq!(
+            texs.len(),
+            678,
+            "expected 678 workshop .tex files, found {}",
+            texs.len()
+        );
+
+        let mut video_count = 0usize;
+        let mut rgba_count = 0usize;
+        let mut raw_count = 0usize;
+        let mut gif_count = 0usize;
+        let mut failures = Vec::new();
+
+        for (name, bytes) in &texs {
+            match TexFile::parse(bytes) {
+                Ok(tex) => {
+                    match &tex.payload {
+                        TexPayload::VideoMp4(mp4) => {
+                            assert!(!mp4.is_empty(), "{name}: empty video mp4");
+                            video_count += 1;
+                        }
+                        TexPayload::Rgba8 { width, height, data } => {
+                            assert_eq!(
+                                data.len(),
+                                (*width as usize) * (*height as usize) * 4,
+                                "{name}: invalid RGBA8 byte size"
+                            );
+                            rgba_count += 1;
+                        }
+                        TexPayload::Raw { mipmaps, .. } => {
+                            assert!(!mipmaps.is_empty(), "{name}: 0 raw mipmaps");
+                            assert!(!mipmaps[0].data.is_empty(), "{name}: empty mip0");
+                            raw_count += 1;
+                        }
+                    }
+                    if tex.is_gif() {
+                        gif_count += 1;
+                    }
+                }
+                Err(e) => failures.push(format!("{name}: {e:#}")),
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "TEX parse failures ({}/{}):\n{}",
+            failures.len(),
+            texs.len(),
+            failures.join("\n")
+        );
+        eprintln!(
+            "TEX OK: {}/{} files | video={video_count} rgba8={rgba_count} raw={raw_count} gif={gif_count}",
+            texs.len(),
+            texs.len()
+        );
+    }
+
+    #[test]
+    fn test_parse_all_workshop_scene_material_effect_particle_jsons() {
+        let workshop = default_workshop_dir();
+        if !workshop.is_dir() {
+            return;
+        }
+
+        let scenes = collect_workshop_files(&workshop, |name| {
+            let nl = name.to_ascii_lowercase();
+            nl == "scene.json" || nl.ends_with("/scene.json")
+        });
+        assert!(
+            scenes.len() >= 46,
+            "expected >=46 workshop scene.json files, found {}",
+            scenes.len()
+        );
+
+        let mut scene_failures = Vec::new();
+        let mut total_objects = 0usize;
+        for (name, bytes) in &scenes {
+            match SceneData::parse_bytes(bytes) {
+                Ok(scene) => {
+                    total_objects += scene.objects.len();
+                }
+                Err(e) => scene_failures.push(format!("{name}: {e:#}")),
+            }
+        }
+        assert!(
+            scene_failures.is_empty(),
+            "scene.json failures:\n{}",
+            scene_failures.join("\n")
+        );
+
+        let particles = collect_workshop_files(&workshop, |name| {
+            let nl = name.to_ascii_lowercase();
+            nl.starts_with("particles/") && nl.ends_with(".json")
+        });
+        let mut prt_failures = Vec::new();
+        for (name, bytes) in &particles {
+            if let Err(e) = ParticleDef::parse_bytes(bytes) {
+                prt_failures.push(format!("{name}: {e:#}"));
+            }
+        }
+        assert!(
+            prt_failures.is_empty(),
+            "particle JSON failures:\n{}",
+            prt_failures.join("\n")
+        );
+
+        let materials = collect_workshop_files(&workshop, |name| {
+            let nl = name.to_ascii_lowercase();
+            nl.starts_with("materials/") && nl.ends_with(".json")
+        });
+        let mut mat_failures = Vec::new();
+        for (name, bytes) in &materials {
+            if let Err(e) = MaterialData::parse_bytes(bytes) {
+                mat_failures.push(format!("{name}: {e:#}"));
+            }
+        }
+        assert!(
+            mat_failures.is_empty(),
+            "material JSON failures:\n{}",
+            mat_failures.join("\n")
+        );
+
+        let effects = collect_workshop_files(&workshop, |name| {
+            let nl = name.to_ascii_lowercase();
+            nl.starts_with("effects/") && nl.ends_with("effect.json")
+        });
+        let mut eff_failures = Vec::new();
+        for (name, bytes) in &effects {
+            if let Err(e) = EffectData::parse_bytes(bytes) {
+                eff_failures.push(format!("{name}: {e:#}"));
+            }
+        }
+        assert!(
+            eff_failures.is_empty(),
+            "effect JSON failures:\n{}",
+            eff_failures.join("\n")
+        );
+
+        eprintln!(
+            "JSON OK: scenes={} (objects={total_objects}) | particles={} | materials={} | effects={}",
+            scenes.len(),
+            particles.len(),
+            materials.len(),
+            effects.len()
+        );
+    }
+}

@@ -1,0 +1,1175 @@
+use ahash::AHashMap;
+use anyhow::{Context, Result};
+use glam::{Vec2, Vec3, Vec4};
+use serde_json::{Map, Value};
+use wpe_core::{UserPropValue, UserProperties, parse_vec2, parse_vec3, parse_vec4, strip_bom};
+
+/// User-property binding on a dynamic Wallpaper Engine scene/material value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserBinding {
+    pub name: String,
+    pub condition: Option<String>,
+}
+
+/// SceneScript binding on a dynamic Wallpaper Engine value.
+#[derive(Debug, Clone)]
+pub struct ScriptBinding {
+    pub source: String,
+    pub properties: Map<String, Value>,
+}
+
+/// Typed shader uniform constant value (float, vec2, vec3, vec4, or int).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ShaderValue {
+    Float(f32),
+    Vec2(Vec2),
+    Vec3(Vec3),
+    Vec4(Vec4),
+    Int(i32),
+}
+
+impl ShaderValue {
+    pub fn as_f32(&self) -> f32 {
+        match *self {
+            Self::Float(v) => v,
+            Self::Int(v) => v as f32,
+            Self::Vec2(v) => v.x,
+            Self::Vec3(v) => v.x,
+            Self::Vec4(v) => v.x,
+        }
+    }
+
+    pub fn as_vec2(&self) -> Vec2 {
+        match *self {
+            Self::Vec2(v) => v,
+            Self::Vec3(v) => v.truncate(),
+            Self::Vec4(v) => Vec2::new(v.x, v.y),
+            Self::Float(v) => Vec2::splat(v),
+            Self::Int(v) => Vec2::splat(v as f32),
+        }
+    }
+
+    pub fn as_vec3(&self) -> Vec3 {
+        match *self {
+            Self::Vec3(v) => v,
+            Self::Vec4(v) => v.truncate(),
+            Self::Vec2(v) => v.extend(0.0),
+            Self::Float(v) => Vec3::splat(v),
+            Self::Int(v) => Vec3::splat(v as f32),
+        }
+    }
+
+    pub fn as_vec4(&self) -> Vec4 {
+        match *self {
+            Self::Vec4(v) => v,
+            Self::Vec3(v) => v.extend(1.0),
+            Self::Vec2(v) => Vec4::new(v.x, v.y, 0.0, 1.0),
+            Self::Float(v) => Vec4::splat(v),
+            Self::Int(v) => Vec4::splat(v as f32),
+        }
+    }
+}
+
+/// Trait for parsing Wallpaper Engine JSON values and `UserPropValue` into strongly-typed Rust values.
+pub trait FromWeValue: Sized + Clone {
+    fn from_json_value(v: &Value, fallback: Self) -> Self;
+    fn from_user_prop(v: &UserPropValue, fallback: Self) -> Self;
+
+    /// Optional override for resolving a `UserBinding` (used by `bool` for condition matching).
+    fn resolve_user_binding(binding: &UserBinding, props: &UserProperties, default: &Self) -> Self {
+        if let Some(cond) = binding.condition.as_deref()
+            && !cond.is_empty()
+            && !props.matches_condition(&binding.name, Some(cond))
+        {
+            return default.clone();
+        }
+        match props.get(&binding.name) {
+            Some(pv) => Self::from_user_prop(pv, default.clone()),
+            None => default.clone(),
+        }
+    }
+}
+
+impl FromWeValue for bool {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(b) = v.as_bool() {
+            b
+        } else if let Some(n) = v.as_i64() {
+            n != 0
+        } else if let Some(f) = v.as_f64() {
+            f != 0.0
+        } else if let Some(s) = v.as_str() {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" => false,
+                _ => fallback,
+            }
+        } else {
+            fallback
+        }
+    }
+
+    fn from_user_prop(v: &UserPropValue, _fallback: Self) -> Self {
+        v.as_bool()
+    }
+
+    fn resolve_user_binding(binding: &UserBinding, props: &UserProperties, default: &Self) -> Self {
+        if let Some(cond) = binding.condition.as_deref()
+            && !cond.is_empty()
+        {
+            return props.matches_condition(&binding.name, Some(cond));
+        }
+        match props.get(&binding.name) {
+            Some(pv) => pv.as_bool(),
+            None => *default,
+        }
+    }
+}
+
+impl FromWeValue for f32 {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(f) = v.as_f64() {
+            f as f32
+        } else if let Some(i) = v.as_i64() {
+            i as f32
+        } else if let Some(b) = v.as_bool() {
+            if b { 1.0 } else { 0.0 }
+        } else if let Some(s) = v.as_str() {
+            s.trim().parse::<f32>().unwrap_or(fallback)
+        } else {
+            fallback
+        }
+    }
+
+    fn from_user_prop(v: &UserPropValue, _fallback: Self) -> Self {
+        v.as_f32()
+    }
+}
+
+impl FromWeValue for i32 {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(i) = v.as_i64() {
+            i as i32
+        } else if let Some(f) = v.as_f64() {
+            f as i32
+        } else if let Some(b) = v.as_bool() {
+            if b { 1 } else { 0 }
+        } else if let Some(s) = v.as_str() {
+            s.trim()
+                .parse::<i32>()
+                .unwrap_or_else(|_| s.trim().parse::<f32>().map(|f| f as i32).unwrap_or(fallback))
+        } else {
+            fallback
+        }
+    }
+
+    fn from_user_prop(v: &UserPropValue, _fallback: Self) -> Self {
+        v.as_i32()
+    }
+}
+
+impl FromWeValue for Vec2 {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(s) = v.as_str() {
+            parse_vec2(s, fallback)
+        } else if let Some(f) = v.as_f64() {
+            Vec2::splat(f as f32)
+        } else if let Some(arr) = v.as_array() {
+            let x = arr.first().and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.x);
+            let y = arr.get(1).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.y);
+            Vec2::new(x, y)
+        } else {
+            fallback
+        }
+    }
+
+    fn from_user_prop(v: &UserPropValue, _fallback: Self) -> Self {
+        v.as_vec2()
+    }
+}
+
+impl FromWeValue for Vec3 {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(s) = v.as_str() {
+            parse_vec3(s, fallback)
+        } else if let Some(f) = v.as_f64() {
+            Vec3::splat(f as f32)
+        } else if let Some(arr) = v.as_array() {
+            let x = arr.first().and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.x);
+            let y = arr.get(1).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.y);
+            let z = arr.get(2).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.z);
+            Vec3::new(x, y, z)
+        } else {
+            fallback
+        }
+    }
+
+    fn from_user_prop(v: &UserPropValue, _fallback: Self) -> Self {
+        v.as_vec3()
+    }
+}
+
+impl FromWeValue for Vec4 {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(s) = v.as_str() {
+            parse_vec4(s, fallback)
+        } else if let Some(f) = v.as_f64() {
+            Vec4::splat(f as f32)
+        } else if let Some(arr) = v.as_array() {
+            let x = arr.first().and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.x);
+            let y = arr.get(1).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.y);
+            let z = arr.get(2).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.z);
+            let w = arr.get(3).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(fallback.w);
+            Vec4::new(x, y, z, w)
+        } else {
+            fallback
+        }
+    }
+
+    fn from_user_prop(v: &UserPropValue, _fallback: Self) -> Self {
+        match v {
+            UserPropValue::String(s) => parse_vec4(s, Vec4::ONE),
+            UserPropValue::Color(c) => c.extend(1.0),
+            UserPropValue::Float(f) => Vec4::splat(*f),
+            UserPropValue::Int(i) => Vec4::splat(*i as f32),
+            UserPropValue::Bool(b) => Vec4::splat(if *b { 1.0 } else { 0.0 }),
+        }
+    }
+}
+
+impl FromWeValue for String {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(s) = v.as_str() {
+            s.to_string()
+        } else if let Some(b) = v.as_bool() {
+            if b { "true".into() } else { "false".into() }
+        } else if let Some(i) = v.as_i64() {
+            i.to_string()
+        } else if let Some(f) = v.as_f64() {
+            f.to_string()
+        } else {
+            fallback
+        }
+    }
+
+    fn from_user_prop(v: &UserPropValue, _fallback: Self) -> Self {
+        v.as_string()
+    }
+}
+
+impl FromWeValue for ShaderValue {
+    fn from_json_value(v: &Value, fallback: Self) -> Self {
+        if let Some(f) = v.as_f64() {
+            return Self::Float(f as f32);
+        }
+        if let Some(b) = v.as_bool() {
+            return Self::Float(if b { 1.0 } else { 0.0 });
+        }
+        if let Some(s) = v.as_str() {
+            let parts: Vec<f32> = s
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|p| !p.is_empty())
+                .filter_map(|p| p.parse::<f32>().ok())
+                .collect();
+            return match parts.len() {
+                1 => Self::Float(parts[0]),
+                2 => Self::Vec2(Vec2::new(parts[0], parts[1])),
+                3 => Self::Vec3(Vec3::new(parts[0], parts[1], parts[2])),
+                4.. => Self::Vec4(Vec4::new(parts[0], parts[1], parts[2], parts[3])),
+                _ => fallback,
+            };
+        }
+        if let Some(arr) = v.as_array() {
+            let parts: Vec<f32> = arr
+                .iter()
+                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                .collect();
+            return match parts.len() {
+                1 => Self::Float(parts[0]),
+                2 => Self::Vec2(Vec2::new(parts[0], parts[1])),
+                3 => Self::Vec3(Vec3::new(parts[0], parts[1], parts[2])),
+                4.. => Self::Vec4(Vec4::new(parts[0], parts[1], parts[2], parts[3])),
+                _ => fallback,
+            };
+        }
+        fallback
+    }
+
+    fn from_user_prop(v: &UserPropValue, fallback: Self) -> Self {
+        match v {
+            UserPropValue::Float(f) => Self::Float(*f),
+            UserPropValue::Int(i) => Self::Int(*i as i32),
+            UserPropValue::Bool(b) => Self::Float(if *b { 1.0 } else { 0.0 }),
+            UserPropValue::Color(c) => Self::Vec3(*c),
+            UserPropValue::String(s) => Self::from_json_value(&Value::String(s.clone()), fallback),
+        }
+    }
+}
+
+/// A Wallpaper Engine property value that may be static, bound to a user property, or driven by a SceneScript.
+#[derive(Debug, Clone)]
+pub struct DynamicVal<T> {
+    pub default: T,
+    pub user: Option<UserBinding>,
+    pub script: Option<ScriptBinding>,
+}
+
+impl<T> DynamicVal<T> {
+    pub fn constant(default: T) -> Self {
+        Self {
+            default,
+            user: None,
+            script: None,
+        }
+    }
+
+    pub fn is_scripted(&self) -> bool {
+        self.script.is_some()
+    }
+}
+
+impl<T: FromWeValue> DynamicVal<T> {
+    /// Parse a WE field that may be a primitive, string, or `{ "value": ..., "user": ..., "script": ..., "scriptproperties": ... }`.
+    pub fn parse_json(val: Option<&Value>, fallback: T) -> Self {
+        let Some(v) = val else {
+            return Self::constant(fallback);
+        };
+        if v.is_null() {
+            return Self::constant(fallback);
+        }
+        if let Some(obj) = v.as_object() {
+            let has_wrapper = obj.contains_key("value")
+                || obj.contains_key("user")
+                || obj.contains_key("script");
+            if has_wrapper {
+                let default = obj
+                    .get("value")
+                    .map(|inner| T::from_json_value(inner, fallback.clone()))
+                    .unwrap_or(fallback);
+
+                let user = obj.get("user").and_then(parse_user_binding);
+
+                let script = obj.get("script").and_then(|s| s.as_str()).map(|src| {
+                    let properties = obj
+                        .get("scriptproperties")
+                        .and_then(|p| p.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    ScriptBinding {
+                        source: src.to_string(),
+                        properties,
+                    }
+                });
+
+                return Self {
+                    default,
+                    user,
+                    script,
+                };
+            }
+        }
+        Self::constant(T::from_json_value(v, fallback))
+    }
+
+    /// Resolve the value using the active `UserProperties` (falls back to `self.default`).
+    pub fn resolve(&self, props: &UserProperties) -> T {
+        if let Some(ref binding) = self.user {
+            T::resolve_user_binding(binding, props, &self.default)
+        } else {
+            self.default.clone()
+        }
+    }
+}
+
+fn parse_user_binding(v: &Value) -> Option<UserBinding> {
+    if let Some(name) = v.as_str() {
+        if !name.is_empty() {
+            return Some(UserBinding {
+                name: name.to_string(),
+                condition: None,
+            });
+        }
+    } else if let Some(obj) = v.as_object() {
+        let name = obj.get("name").and_then(|n| n.as_str())?;
+        if !name.is_empty() {
+            let condition = obj
+                .get("condition")
+                .and_then(|c| {
+                    c.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| c.as_i64().map(|i| i.to_string()))
+                        .or_else(|| c.as_bool().map(|b| b.to_string()))
+                });
+            return Some(UserBinding {
+                name: name.to_string(),
+                condition,
+            });
+        }
+    }
+    None
+}
+
+/// Camera block in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct SceneCamera {
+    pub center: Vec3,
+    pub eye: Vec3,
+    pub up: Vec3,
+}
+
+impl Default for SceneCamera {
+    fn default() -> Self {
+        Self {
+            center: Vec3::ZERO,
+            eye: Vec3::new(0.0, 0.0, 1.0),
+            up: Vec3::Y,
+        }
+    }
+}
+
+/// Orthogonal projection settings in `scene.json`.
+#[derive(Debug, Clone, Copy)]
+pub struct OrthogonalProjection {
+    pub width: f32,
+    pub height: f32,
+    pub auto: bool,
+}
+
+impl Default for OrthogonalProjection {
+    fn default() -> Self {
+        Self {
+            width: 1920.0,
+            height: 1080.0,
+            auto: true,
+        }
+    }
+}
+
+/// General scene settings in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct SceneGeneral {
+    pub clear_color: DynamicVal<Vec3>,
+    pub ambient_color: DynamicVal<Vec3>,
+    pub skylight_color: DynamicVal<Vec3>,
+    pub clear_enabled: bool,
+    pub bloom: DynamicVal<bool>,
+    pub bloom_strength: DynamicVal<f32>,
+    pub bloom_threshold: DynamicVal<f32>,
+    pub bloom_tint: DynamicVal<Vec3>,
+    pub hdr: bool,
+    pub camera_parallax: DynamicVal<bool>,
+    pub camera_parallax_amount: DynamicVal<f32>,
+    pub camera_parallax_delay: DynamicVal<f32>,
+    pub camera_parallax_mouse_influence: DynamicVal<f32>,
+    pub camera_shake: DynamicVal<bool>,
+    pub camera_shake_amplitude: DynamicVal<f32>,
+    pub camera_shake_roughness: DynamicVal<f32>,
+    pub camera_shake_speed: DynamicVal<f32>,
+    pub orthogonal_projection: OrthogonalProjection,
+    pub fov: f32,
+    pub nearz: f32,
+    pub farz: f32,
+    pub zoom: f32,
+}
+
+impl Default for SceneGeneral {
+    fn default() -> Self {
+        Self {
+            clear_color: DynamicVal::constant(Vec3::ZERO),
+            ambient_color: DynamicVal::constant(Vec3::splat(0.2)),
+            skylight_color: DynamicVal::constant(Vec3::splat(0.3)),
+            clear_enabled: true,
+            bloom: DynamicVal::constant(false),
+            bloom_strength: DynamicVal::constant(2.0),
+            bloom_threshold: DynamicVal::constant(0.65),
+            bloom_tint: DynamicVal::constant(Vec3::ONE),
+            hdr: false,
+            camera_parallax: DynamicVal::constant(false),
+            camera_parallax_amount: DynamicVal::constant(0.5),
+            camera_parallax_delay: DynamicVal::constant(0.1),
+            camera_parallax_mouse_influence: DynamicVal::constant(1.0),
+            camera_shake: DynamicVal::constant(false),
+            camera_shake_amplitude: DynamicVal::constant(0.5),
+            camera_shake_roughness: DynamicVal::constant(1.0),
+            camera_shake_speed: DynamicVal::constant(3.0),
+            orthogonal_projection: OrthogonalProjection::default(),
+            fov: 50.0,
+            nearz: 0.01,
+            farz: 10000.0,
+            zoom: 1.0,
+        }
+    }
+}
+
+/// Per-pass override stored inside an object's `effects[]` entry in `scene.json`.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectEffectPassOverride {
+    pub id: i32,
+    pub combos: AHashMap<String, i32>,
+    pub constant_shader_values: AHashMap<String, DynamicVal<ShaderValue>>,
+    pub textures: Vec<Option<String>>,
+    pub user_textures: Vec<Option<Value>>,
+}
+
+/// An effect attached to a scene object (image or text).
+#[derive(Debug, Clone)]
+pub struct ObjectEffect {
+    pub id: i32,
+    pub name: String,
+    pub file: String,
+    pub visible: DynamicVal<bool>,
+    pub passes: Vec<ObjectEffectPassOverride>,
+}
+
+/// Puppet animation layer attached to an image object in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct AnimationLayer {
+    pub id: i32,
+    pub animation: i32,
+    pub name: String,
+    pub rate: DynamicVal<f32>,
+    pub blend: DynamicVal<f32>,
+    pub additive: bool,
+    pub visible: DynamicVal<bool>,
+}
+
+/// Image / puppet mesh object in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct ImageObject {
+    pub model_path: String,
+    pub alpha: DynamicVal<f32>,
+    pub color: DynamicVal<Vec3>,
+    pub brightness: DynamicVal<f32>,
+    pub color_blend_mode: i32,
+    pub alignment: String,
+    pub size: Vec2,
+    pub copy_background: bool,
+    pub clamp_uvs: bool,
+    pub perspective: bool,
+    pub solid: bool,
+    pub instance_textures: Vec<Option<String>>,
+    pub instance_override: Option<Value>,
+    pub effects: Vec<ObjectEffect>,
+    pub animation_layers: Vec<AnimationLayer>,
+}
+
+/// Per-instance particle overrides in `scene.json`.
+#[derive(Debug, Clone, Default)]
+pub struct ParticleInstanceOverride {
+    pub alpha: Option<DynamicVal<f32>>,
+    pub color: Option<DynamicVal<Vec3>>,
+    pub colorn: Option<DynamicVal<Vec3>>,
+    pub count: Option<DynamicVal<f32>>,
+    pub lifetime: Option<DynamicVal<f32>>,
+    pub rate: Option<DynamicVal<f32>>,
+    pub size: Option<DynamicVal<f32>>,
+    pub speed: Option<DynamicVal<f32>>,
+    pub override_texture: Option<String>,
+    pub raw: Option<Value>,
+}
+
+/// Particle system instance in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct ParticleObject {
+    pub particle_path: Option<String>,
+    pub inline_particle: Option<Value>,
+    pub instance_override: ParticleInstanceOverride,
+}
+
+/// Text layer object in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct TextObject {
+    pub text: DynamicVal<String>,
+    pub font: String,
+    pub pointsize: DynamicVal<f32>,
+    pub size: Vec2,
+    pub color: DynamicVal<Vec3>,
+    pub alpha: DynamicVal<f32>,
+    pub brightness: DynamicVal<f32>,
+    pub horizontal_align: String,
+    pub vertical_align: String,
+    pub padding: f32,
+    pub background_color: Vec3,
+    pub opaque_background: bool,
+    pub effects: Vec<ObjectEffect>,
+}
+
+/// Audio/sound object in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct SoundObject {
+    pub sounds: Vec<String>,
+    pub playback_mode: String,
+    pub volume: DynamicVal<f32>,
+    pub min_time: f32,
+    pub max_time: f32,
+    pub start_silent: bool,
+}
+
+/// Specialized payload for a `SceneObject`.
+#[derive(Debug, Clone)]
+pub enum ObjectKind {
+    Image(ImageObject),
+    Particle(ParticleObject),
+    Text(TextObject),
+    Sound(SoundObject),
+    Group,
+}
+
+/// A single scene graph node in `scene.json`.
+#[derive(Debug, Clone)]
+pub struct SceneObject {
+    pub id: i32,
+    pub name: String,
+    pub parent: Option<i32>,
+    pub attachment: Option<String>,
+    pub dependencies: Vec<i32>,
+    pub origin: DynamicVal<Vec3>,
+    pub scale: DynamicVal<Vec3>,
+    pub angles: DynamicVal<Vec3>,
+    pub visible: DynamicVal<bool>,
+    pub parallax_depth: DynamicVal<Vec2>,
+    pub lock_transforms: bool,
+    pub kind: ObjectKind,
+}
+
+/// Fully parsed `scene.json`.
+#[derive(Debug, Clone, Default)]
+pub struct SceneData {
+    pub camera: SceneCamera,
+    pub general: SceneGeneral,
+    pub objects: Vec<SceneObject>,
+}
+
+impl SceneData {
+    pub fn parse_str(text: &str) -> Result<Self> {
+        let root: Value = serde_json::from_str(strip_bom(text))
+            .context("failed to parse scene.json as JSON")?;
+        Self::from_json(&root)
+    }
+
+    pub fn parse_bytes(bytes: &[u8]) -> Result<Self> {
+        let text = String::from_utf8_lossy(bytes);
+        Self::parse_str(&text)
+    }
+
+    pub fn from_json(root: &Value) -> Result<Self> {
+        let camera = parse_camera(root.get("camera"));
+        let general = parse_general(root.get("general"));
+        let mut objects = Vec::new();
+        if let Some(arr) = root.get("objects").and_then(|o| o.as_array()) {
+            objects.reserve(arr.len());
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    objects.push(parse_scene_object(obj));
+                }
+            }
+        }
+        Ok(Self {
+            camera,
+            general,
+            objects,
+        })
+    }
+}
+
+fn parse_camera(v: Option<&Value>) -> SceneCamera {
+    let Some(obj) = v.and_then(|x| x.as_object()) else {
+        return SceneCamera::default();
+    };
+    let d = SceneCamera::default();
+    SceneCamera {
+        center: obj
+            .get("center")
+            .map(|c| Vec3::from_json_value(c, d.center))
+            .unwrap_or(d.center),
+        eye: obj
+            .get("eye")
+            .map(|c| Vec3::from_json_value(c, d.eye))
+            .unwrap_or(d.eye),
+        up: obj
+            .get("up")
+            .map(|c| Vec3::from_json_value(c, d.up))
+            .unwrap_or(d.up),
+    }
+}
+
+fn parse_general(v: Option<&Value>) -> SceneGeneral {
+    let mut g = SceneGeneral::default();
+    let Some(obj) = v.and_then(|x| x.as_object()) else {
+        return g;
+    };
+
+    g.clear_color = DynamicVal::parse_json(obj.get("clearcolor"), Vec3::ZERO);
+    g.ambient_color = DynamicVal::parse_json(obj.get("ambientcolor"), Vec3::splat(0.2));
+    g.skylight_color = DynamicVal::parse_json(obj.get("skylightcolor"), Vec3::splat(0.3));
+    g.clear_enabled = obj
+        .get("clearenabled")
+        .map(|v| bool::from_json_value(v, true))
+        .unwrap_or(true);
+    g.bloom = DynamicVal::parse_json(obj.get("bloom"), false);
+    g.bloom_strength = DynamicVal::parse_json(obj.get("bloomstrength"), 2.0);
+    g.bloom_threshold = DynamicVal::parse_json(obj.get("bloomthreshold"), 0.65);
+    g.bloom_tint = DynamicVal::parse_json(obj.get("bloomtint"), Vec3::ONE);
+    g.hdr = obj
+        .get("hdr")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
+
+    g.camera_parallax = DynamicVal::parse_json(obj.get("cameraparallax"), false);
+    g.camera_parallax_amount = DynamicVal::parse_json(obj.get("cameraparallaxamount"), 0.5);
+    g.camera_parallax_delay = DynamicVal::parse_json(obj.get("cameraparallaxdelay"), 0.1);
+    g.camera_parallax_mouse_influence =
+        DynamicVal::parse_json(obj.get("cameraparallaxmouseinfluence"), 1.0);
+
+    g.camera_shake = DynamicVal::parse_json(obj.get("camerashake"), false);
+    g.camera_shake_amplitude = DynamicVal::parse_json(obj.get("camerashakeamplitude"), 0.5);
+    g.camera_shake_roughness = DynamicVal::parse_json(obj.get("camerashakeroughness"), 1.0);
+    g.camera_shake_speed = DynamicVal::parse_json(obj.get("camerashakespeed"), 3.0);
+
+    if let Some(op) = obj.get("orthogonalprojection").and_then(|x| x.as_object()) {
+        g.orthogonal_projection = OrthogonalProjection {
+            width: op
+                .get("width")
+                .map(|v| f32::from_json_value(v, 1920.0))
+                .unwrap_or(1920.0),
+            height: op
+                .get("height")
+                .map(|v| f32::from_json_value(v, 1080.0))
+                .unwrap_or(1080.0),
+            auto: op
+                .get("auto")
+                .map(|v| bool::from_json_value(v, false))
+                .unwrap_or(false),
+        };
+    } else if let Some(b) = obj.get("orthogonalprojection").and_then(|x| x.as_bool()) {
+        g.orthogonal_projection.auto = b;
+    }
+
+    g.fov = obj
+        .get("fov")
+        .map(|v| f32::from_json_value(v, 50.0))
+        .unwrap_or(50.0);
+    g.nearz = obj
+        .get("nearz")
+        .map(|v| f32::from_json_value(v, 0.01))
+        .unwrap_or(0.01);
+    g.farz = obj
+        .get("farz")
+        .map(|v| f32::from_json_value(v, 10000.0))
+        .unwrap_or(10000.0);
+    g.zoom = obj
+        .get("zoom")
+        .map(|v| f32::from_json_value(v, 1.0))
+        .unwrap_or(1.0);
+
+    g
+}
+
+fn parse_scene_object(obj: &Map<String, Value>) -> SceneObject {
+    let id = obj
+        .get("id")
+        .map(|v| i32::from_json_value(v, 0))
+        .unwrap_or(0);
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let parent = obj
+        .get("parent")
+        .and_then(|v| if v.is_null() { None } else { Some(i32::from_json_value(v, -1)) })
+        .filter(|&p| p >= 0);
+    let attachment = obj
+        .get("attachment")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let dependencies = obj
+        .get("dependencies")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().map(|n| n as i32))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let origin = DynamicVal::parse_json(obj.get("origin"), Vec3::ZERO);
+    let scale = DynamicVal::parse_json(obj.get("scale"), Vec3::ONE);
+    let angles = DynamicVal::parse_json(obj.get("angles"), Vec3::ZERO);
+    let visible = DynamicVal::parse_json(obj.get("visible"), true);
+    let parallax_depth = DynamicVal::parse_json(obj.get("parallaxDepth"), Vec2::ONE);
+    let lock_transforms = obj
+        .get("locktransforms")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
+
+    let has_text = obj.get("text").is_some_and(|v| !v.is_null());
+    let image_model = obj
+        .get("image")
+        .or_else(|| obj.get("model"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let has_particle = obj.get("particle").is_some_and(|v| !v.is_null());
+    let has_sound = obj.get("sound").is_some_and(|v| !v.is_null());
+
+    let kind = if has_text {
+        ObjectKind::Text(parse_text_object(obj))
+    } else if let Some(model_path) = image_model {
+        ObjectKind::Image(parse_image_object(obj, model_path))
+    } else if has_particle {
+        ObjectKind::Particle(parse_particle_object(obj))
+    } else if has_sound {
+        ObjectKind::Sound(parse_sound_object(obj))
+    } else {
+        ObjectKind::Group
+    };
+
+    SceneObject {
+        id,
+        name,
+        parent,
+        attachment,
+        dependencies,
+        origin,
+        scale,
+        angles,
+        visible,
+        parallax_depth,
+        lock_transforms,
+        kind,
+    }
+}
+
+fn parse_image_object(obj: &Map<String, Value>, model_path: &str) -> ImageObject {
+    let alpha = DynamicVal::parse_json(obj.get("alpha"), 1.0);
+    let color = DynamicVal::parse_json(obj.get("color"), Vec3::ONE);
+    let brightness = DynamicVal::parse_json(obj.get("brightness"), 1.0);
+    let color_blend_mode = obj
+        .get("colorBlendMode")
+        .map(|v| i32::from_json_value(v, 0))
+        .unwrap_or(0);
+    let alignment = obj
+        .get("alignment")
+        .and_then(|v| v.as_str())
+        .unwrap_or("center")
+        .to_string();
+    let size = obj
+        .get("size")
+        .map(|v| Vec2::from_json_value(v, Vec2::ZERO))
+        .unwrap_or(Vec2::ZERO);
+    let copy_background = obj
+        .get("copybackground")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
+    let clamp_uvs = obj
+        .get("clampuvs")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
+    let perspective = obj
+        .get("perspective")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
+    let solid = obj
+        .get("solid")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
+
+    let instance_override = obj.get("instanceoverride").cloned();
+    let mut instance_textures = Vec::new();
+    if let Some(tex_arr) = obj
+        .get("instanceoverride")
+        .and_then(|v| v.get("textures"))
+        .and_then(|v| v.as_array())
+    {
+        instance_textures = parse_texture_slots(tex_arr);
+    } else if let Some(tex_arr) = obj
+        .get("config")
+        .and_then(|v| v.get("textures"))
+        .and_then(|v| v.as_array())
+    {
+        instance_textures = parse_texture_slots(tex_arr);
+    }
+
+    let effects = parse_object_effects(obj.get("effects"));
+    let animation_layers = parse_animation_layers(obj.get("animationlayers"));
+
+    ImageObject {
+        model_path: model_path.to_string(),
+        alpha,
+        color,
+        brightness,
+        color_blend_mode,
+        alignment,
+        size,
+        copy_background,
+        clamp_uvs,
+        perspective,
+        solid,
+        instance_textures,
+        instance_override,
+        effects,
+        animation_layers,
+    }
+}
+
+fn parse_particle_object(obj: &Map<String, Value>) -> ParticleObject {
+    let (particle_path, inline_particle) = match obj.get("particle") {
+        Some(Value::String(s)) => (Some(s.clone()), None),
+        Some(v) if v.is_object() => (None, Some(v.clone())),
+        _ => (None, None),
+    };
+
+    let mut inst = ParticleInstanceOverride::default();
+    if let Some(ov) = obj.get("instanceoverride").and_then(|v| v.as_object()) {
+        if let Some(v) = ov.get("alpha") {
+            inst.alpha = Some(DynamicVal::parse_json(Some(v), 1.0));
+        }
+        if let Some(v) = ov.get("color") {
+            inst.color = Some(DynamicVal::parse_json(Some(v), Vec3::ONE));
+        }
+        if let Some(v) = ov.get("colorn") {
+            inst.colorn = Some(DynamicVal::parse_json(Some(v), Vec3::ONE));
+        }
+        if let Some(v) = ov.get("count") {
+            inst.count = Some(DynamicVal::parse_json(Some(v), 1.0));
+        }
+        if let Some(v) = ov.get("lifetime") {
+            inst.lifetime = Some(DynamicVal::parse_json(Some(v), 1.0));
+        }
+        if let Some(v) = ov.get("rate") {
+            inst.rate = Some(DynamicVal::parse_json(Some(v), 1.0));
+        }
+        if let Some(v) = ov.get("size") {
+            inst.size = Some(DynamicVal::parse_json(Some(v), 1.0));
+        }
+        if let Some(v) = ov.get("speed") {
+            inst.speed = Some(DynamicVal::parse_json(Some(v), 1.0));
+        }
+        inst.override_texture = ov
+            .get("overridetexture")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        inst.raw = obj.get("instanceoverride").cloned();
+    }
+
+    ParticleObject {
+        particle_path,
+        inline_particle,
+        instance_override: inst,
+    }
+}
+
+fn parse_text_object(obj: &Map<String, Value>) -> TextObject {
+    TextObject {
+        text: DynamicVal::parse_json(obj.get("text"), String::new()),
+        font: obj
+            .get("font")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        pointsize: DynamicVal::parse_json(obj.get("pointsize"), 24.0),
+        size: obj
+            .get("size")
+            .map(|v| Vec2::from_json_value(v, Vec2::ZERO))
+            .unwrap_or(Vec2::ZERO),
+        color: DynamicVal::parse_json(obj.get("color"), Vec3::ONE),
+        alpha: DynamicVal::parse_json(obj.get("alpha"), 1.0),
+        brightness: DynamicVal::parse_json(obj.get("brightness"), 1.0),
+        horizontal_align: obj
+            .get("horizontalalign")
+            .and_then(|v| v.as_str())
+            .unwrap_or("center")
+            .to_string(),
+        vertical_align: obj
+            .get("verticalalign")
+            .and_then(|v| v.as_str())
+            .unwrap_or("center")
+            .to_string(),
+        padding: obj
+            .get("padding")
+            .map(|v| f32::from_json_value(v, 0.0))
+            .unwrap_or(0.0),
+        background_color: obj
+            .get("backgroundcolor")
+            .map(|v| Vec3::from_json_value(v, Vec3::ZERO))
+            .unwrap_or(Vec3::ZERO),
+        opaque_background: obj
+            .get("opaquebackground")
+            .map(|v| bool::from_json_value(v, false))
+            .unwrap_or(false),
+        effects: parse_object_effects(obj.get("effects")),
+    }
+}
+
+fn parse_sound_object(obj: &Map<String, Value>) -> SoundObject {
+    let sounds = obj
+        .get("sound")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    SoundObject {
+        sounds,
+        playback_mode: obj
+            .get("playbackmode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("loop")
+            .to_string(),
+        volume: DynamicVal::parse_json(obj.get("volume"), 1.0),
+        min_time: obj
+            .get("mintime")
+            .map(|v| f32::from_json_value(v, 0.0))
+            .unwrap_or(0.0),
+        max_time: obj
+            .get("maxtime")
+            .map(|v| f32::from_json_value(v, 0.0))
+            .unwrap_or(0.0),
+        start_silent: obj
+            .get("startsilent")
+            .map(|v| bool::from_json_value(v, false))
+            .unwrap_or(false),
+    }
+}
+
+pub(crate) fn parse_texture_slots(arr: &[Value]) -> Vec<Option<String>> {
+    arr.iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .collect()
+}
+
+pub(crate) fn parse_combos(v: Option<&Value>) -> AHashMap<String, i32> {
+    let mut out = AHashMap::new();
+    if let Some(obj) = v.and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            let n = i32::from_json_value(val, 0);
+            out.insert(k.clone(), n);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_shader_constants(
+    v: Option<&Value>,
+) -> AHashMap<String, DynamicVal<ShaderValue>> {
+    let mut out = AHashMap::new();
+    if let Some(obj) = v.and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            let dv = DynamicVal::parse_json(Some(val), ShaderValue::Float(0.0));
+            out.insert(k.clone(), dv);
+        }
+    }
+    out
+}
+
+fn parse_object_effects(v: Option<&Value>) -> Vec<ObjectEffect> {
+    let Some(arr) = v.and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let file = obj
+            .get("file")
+            .and_then(|f| f.as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = obj
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
+        let id = obj
+            .get("id")
+            .map(|x| i32::from_json_value(x, 0))
+            .unwrap_or(0);
+        let visible = DynamicVal::parse_json(obj.get("visible"), true);
+
+        let mut passes = Vec::new();
+        if let Some(parr) = obj.get("passes").and_then(|p| p.as_array()) {
+            for pitem in parr {
+                let Some(pobj) = pitem.as_object() else {
+                    continue;
+                };
+                passes.push(ObjectEffectPassOverride {
+                    id: pobj
+                        .get("id")
+                        .map(|x| i32::from_json_value(x, 0))
+                        .unwrap_or(0),
+                    combos: parse_combos(pobj.get("combos")),
+                    constant_shader_values: parse_shader_constants(
+                        pobj.get("constantshadervalues"),
+                    ),
+                    textures: pobj
+                        .get("textures")
+                        .and_then(|t| t.as_array())
+                        .map(|a| parse_texture_slots(a))
+                        .unwrap_or_default(),
+                    user_textures: pobj
+                        .get("usertextures")
+                        .and_then(|t| t.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| if x.is_null() { None } else { Some(x.clone()) })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
+        out.push(ObjectEffect {
+            id,
+            name,
+            file,
+            visible,
+            passes,
+        });
+    }
+    out
+}
+
+fn parse_animation_layers(v: Option<&Value>) -> Vec<AnimationLayer> {
+    let Some(arr) = v.and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        out.push(AnimationLayer {
+            id: obj
+                .get("id")
+                .map(|x| i32::from_json_value(x, 0))
+                .unwrap_or(0),
+            animation: obj
+                .get("animation")
+                .map(|x| i32::from_json_value(x, -1))
+                .unwrap_or(-1),
+            name: obj
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string(),
+            rate: DynamicVal::parse_json(obj.get("rate"), 1.0),
+            blend: DynamicVal::parse_json(obj.get("blend"), 1.0),
+            additive: obj
+                .get("additive")
+                .map(|x| bool::from_json_value(x, false))
+                .unwrap_or(false),
+            visible: DynamicVal::parse_json(obj.get("visible"), true),
+        });
+    }
+    out
+}

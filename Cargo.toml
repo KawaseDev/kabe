@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wpe-core",
+    "crates/wpe-formats",
+    "crates/wpe-shader",
+    "crates/wpe-script",
+    "crates/wpe-particles",
+    "crates/wpe-video",
+    "crates/wpe-render",
+    "crates/wpe-wayland",
+    "crates/wpe-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+lz4_flex = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+blake3 = "1.5"
+regex = "1.11"
+once_cell = "1.20"
+ahash = "0.8"
+libc = "0.2"
+libloading = "0.8"
+glow = "0.16"
+khronos-egl = { version = "6.0", features = ["dynamic"] }
+wayland-client = "0.31"
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+rquickjs = { version = "0.9", features = ["bindgen", "array-buffer", "classes", "macro"] }
+fastrand = "2.3"
+rusttype = "0.9"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,15 @@
+[package]
+name = "wpe-shader"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wpe-core = { path = "../wpe-core" }
+anyhow.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ahash.workspace = true
+blake3.workspace = true
+regex.workspace = true
+once_cell.workspace = true

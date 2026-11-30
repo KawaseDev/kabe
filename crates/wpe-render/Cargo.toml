@@ -1,0 +1,24 @@
+[package]
+name = "wpe-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wpe-core = { path = "../wpe-core" }
+wpe-formats = { path = "../wpe-formats" }
+wpe-shader = { path = "../wpe-shader" }
+wpe-script = { path = "../wpe-script" }
+wpe-particles = { path = "../wpe-particles" }
+wpe-video = { path = "../wpe-video" }
+anyhow.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+ahash.workspace = true
+glow.workspace = true
+khronos-egl.workspace = true
+libloading.workspace = true
+libc.workspace = true
+image.workspace = true
+rusttype.workspace = true

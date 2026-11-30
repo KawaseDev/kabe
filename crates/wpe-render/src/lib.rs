@@ -19,7 +19,7 @@ pub mod shader_gl;
 pub mod text;
 
 pub use audio::{AudioCapture, AudioSpectrum};
-pub use egl_ctx::{EglContext, EglSurfaceTarget, ImportedDmaBuf};
+pub use egl_ctx::{EglContext, EglDmaBufImporter, EglSurfaceTarget, ImportedDmaBuf};
 pub use fbo_pool::{Fbo, FboPool, compute_effect_fbo_size};
 pub use gpu_tex::{AnimatedTexSource, GpuTexture};
 pub use scene_renderer::{CursorEventKind, RenderOptions, RenderStats, SceneRenderer};

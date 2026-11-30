@@ -886,6 +886,9 @@ pub struct TextObject {
     pub horizontal_align: String,
     pub vertical_align: String,
     pub padding: f32,
+    pub padding_xy: Vec2,
+    pub limit_width: bool,
+    pub max_width: f32,
     pub background_color: Vec3,
     pub opaque_background: bool,
     pub effects: Vec<ObjectEffect>,
@@ -1259,6 +1262,10 @@ fn parse_particle_object(obj: &Map<String, Value>) -> ParticleObject {
 }
 
 fn parse_text_object(obj: &Map<String, Value>) -> TextObject {
+    let padding_xy = obj
+        .get("padding")
+        .map(|v| Vec2::from_json_value(v, Vec2::ZERO))
+        .unwrap_or(Vec2::ZERO);
     TextObject {
         text: DynamicVal::parse_json(obj.get("text"), String::new()),
         font: obj
@@ -1284,8 +1291,14 @@ fn parse_text_object(obj: &Map<String, Value>) -> TextObject {
             .and_then(|v| v.as_str())
             .unwrap_or("center")
             .to_string(),
-        padding: obj
-            .get("padding")
+        padding: padding_xy.x,
+        padding_xy,
+        limit_width: obj
+            .get("limitwidth")
+            .map(|v| bool::from_json_value(v, false))
+            .unwrap_or(false),
+        max_width: obj
+            .get("maxwidth")
             .map(|v| f32::from_json_value(v, 0.0))
             .unwrap_or(0.0),
         background_color: obj

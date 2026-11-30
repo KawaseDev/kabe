@@ -29,6 +29,7 @@ use wpe_shader::{
 };
 
 use crate::audio::{AudioCapture, AudioSpectrum};
+use crate::egl_ctx::EglDmaBufImporter;
 use crate::fbo_pool::{Fbo, FboPool, compute_effect_fbo_size};
 use crate::gpu_tex::GpuTexture;
 use crate::shader_gl::{
@@ -52,7 +53,7 @@ pub enum CursorEventKind {
     Leave,
 }
 
-/// Runtime rendering switches (audio, particles, mouse, parallax, VA-API).
+/// Runtime rendering switches (audio, particles, mouse, parallax, VA-API, DMABUF).
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub silent: bool,
@@ -60,6 +61,9 @@ pub struct RenderOptions {
     pub disable_mouse: bool,
     pub disable_parallax: bool,
     pub prefer_vaapi: bool,
+    /// Optional zero-copy VA-API DMABUF -> `EGLImageKHR` -> `GL_TEXTURE_2D` importer
+    /// (typically obtained from [`crate::EglContext::dmabuf_importer`]).
+    pub dmabuf_importer: Option<EglDmaBufImporter>,
 }
 
 impl Default for RenderOptions {
@@ -70,6 +74,7 @@ impl Default for RenderOptions {
             disable_mouse: false,
             disable_parallax: false,
             prefer_vaapi: true,
+            dmabuf_importer: None,
         }
     }
 }
@@ -354,10 +359,16 @@ struct TexStore {
     transparent: usize,
     black: usize,
     flat_normal: usize,
+    dmabuf_importer: Option<EglDmaBufImporter>,
+    max_video_size: Option<(u32, u32)>,
 }
 
 impl TexStore {
-    fn new(gl: &glow::Context) -> Result<Self> {
+    fn new(
+        gl: &glow::Context,
+        dmabuf_importer: Option<EglDmaBufImporter>,
+        max_video_size: Option<(u32, u32)>,
+    ) -> Result<Self> {
         let white_tex = GpuTexture::create_solid_rgba(gl, [255, 255, 255, 255])?;
         let trans_tex = GpuTexture::create_solid_rgba(gl, [0, 0, 0, 0])?;
         let black_tex = GpuTexture::create_solid_rgba(gl, [0, 0, 0, 255])?;
@@ -369,7 +380,13 @@ impl TexStore {
             transparent: 1,
             black: 2,
             flat_normal: 3,
+            dmabuf_importer,
+            max_video_size,
         })
+    }
+
+    fn len(&self) -> usize {
+        self.textures.len()
     }
 
     fn load_asset(
@@ -419,7 +436,13 @@ impl TexStore {
         for cand in &candidates {
             if let Ok(bytes) = resolver.read_bytes(cand) {
                 match TexFile::parse(&bytes) {
-                    Ok(tex_file) => match GpuTexture::upload_tex_file(gl, &tex_file, prefer_vaapi) {
+                    Ok(tex_file) => match GpuTexture::upload_tex_file(
+                        gl,
+                        &tex_file,
+                        prefer_vaapi,
+                        self.dmabuf_importer.clone(),
+                        self.max_video_size,
+                    ) {
                         Ok(gpu_tex) => {
                             let idx = self.textures.len();
                             self.textures.push(gpu_tex);
@@ -460,7 +483,13 @@ impl TexStore {
         if let Some(&idx) = self.by_key.get(&key) {
             return Some(idx);
         }
-        match GpuTexture::load_external_file(gl, path, prefer_vaapi) {
+        match GpuTexture::load_external_file(
+            gl,
+            path,
+            prefer_vaapi,
+            self.dmabuf_importer.clone(),
+            self.max_video_size,
+        ) {
             Ok(gpu_tex) => {
                 let idx = self.textures.len();
                 self.textures.push(gpu_tex);
@@ -474,14 +503,24 @@ impl TexStore {
         }
     }
 
-    fn update_all(&mut self, gl: &glow::Context, dt: f32) -> bool {
+    /// Update ONLY animated textures whose index is marked active in `active_mask`,
+    /// and release idle hidden video decoders back to lazy state after 2s of invisibility.
+    fn update_active(&mut self, gl: &glow::Context, dt: f32, active_mask: &[bool]) -> bool {
         let mut any = false;
-        for tex in &mut self.textures {
-            if tex.update(gl, dt) {
-                any = true;
+        for (idx, tex) in self.textures.iter_mut().enumerate() {
+            if active_mask.get(idx).copied().unwrap_or(false) {
+                if tex.update(gl, dt) {
+                    any = true;
+                }
+            } else {
+                tex.tick_inactive(gl, dt);
             }
         }
         any
+    }
+
+    fn active_dmabuf_count(&self) -> usize {
+        self.textures.iter().filter(|t| t.is_dmabuf_active()).count()
     }
 
     fn get(&self, idx: usize) -> &GpuTexture {
@@ -489,7 +528,7 @@ impl TexStore {
     }
 
     fn destroy_all(&mut self, gl: &glow::Context) {
-        for tex in self.textures.drain(..) {
+        for mut tex in self.textures.drain(..) {
             tex.destroy(gl);
         }
     }
@@ -520,7 +559,7 @@ fn upload_animated_image_direct(
         gif_width: w,
         gif_height: h,
     };
-    let mut gpu = GpuTexture::upload_tex_file(gl, &tf, false)?;
+    let mut gpu = GpuTexture::upload_tex_file(gl, &tf, false, None, None)?;
     if img.is_animated() {
         let total = img.total_duration_sec().max(0.01);
         gpu.animated = crate::gpu_tex::AnimatedTexSource::Gif {
@@ -878,7 +917,8 @@ struct TextLayerRuntime {
     renderer: TextRenderer,
     pointsize_default: f32,
     size: Vec2,
-    padding: f32,
+    padding: Vec2,
+    limit_width: bool,
     opaque_bg: bool,
     bg_color: Vec3,
     brightness_default: f32,
@@ -978,6 +1018,7 @@ pub struct SceneRenderer {
     audio_capture: AudioCapture,
     bone_scratch: Vec<f32>,
     draw_order_scratch: Vec<usize>,
+    active_tex_mask: Vec<bool>,
 }
 
 impl SceneRenderer {
@@ -1091,7 +1132,7 @@ impl SceneRenderer {
         };
 
         let master_fbo = Fbo::allocate(&gl, rw, rh, scene.general.hdr)?;
-        let mut tex_store = TexStore::new(&gl)?;
+        let mut tex_store = TexStore::new(&gl, opts.dmabuf_importer.clone(), Some((rw, rh)))?;
         let mut program_cache = ProgramCache::new();
         let disk_cache = ShaderDiskCache::open_default();
         let effect_index = EffectAssetIndex::build(&resolver.assets_dir);
@@ -1538,6 +1579,7 @@ impl SceneRenderer {
         );
 
         let default_dt = 1.0 / (perf.fps.max(1) as f32);
+        let active_tex_mask = vec![false; tex_store.len()];
 
         Ok(Self {
             gl,
@@ -1606,7 +1648,13 @@ impl SceneRenderer {
             audio_capture,
             bone_scratch: Vec::with_capacity(128 * 12),
             draw_order_scratch: Vec::with_capacity(total_layers),
+            active_tex_mask,
         })
+    }
+
+    /// Number of video textures currently receiving zero-copy VA-API DMABUF EGLImages.
+    pub fn active_dmabuf_video_count(&self) -> usize {
+        self.tex_store.active_dmabuf_count()
     }
 
     /// Internal render resolution `(width, height)`.
@@ -1712,9 +1760,6 @@ impl SceneRenderer {
         let audio = self.audio_capture.snapshot();
         let audio_avg = audio.average_level();
 
-        // Update animated textures (video MP4 / GIF) — only uploads when frame PTS is due!
-        self.tex_store.update_all(&self.gl, dt);
-
         // Advance SceneScripts (timers, animation layers, update() hooks)
         let cursor_world = Vec2::new(ptr.x * self.ortho_w, (1.0 - ptr.y) * self.ortho_h);
         self.script_engine
@@ -1725,6 +1770,10 @@ impl SceneRenderer {
 
         // Evaluate parent->child world transforms, puppet bone worlds, and visibility
         self.evaluate_scene_graph(dt, cursor_world, audio_avg);
+
+        // Visibility-gated animated texture updates (AFTER scripts & timelines update visible/alpha!):
+        // Only decode/upload video & GIF textures actually referenced by currently visible layers!
+        self.update_visible_animated_textures(dt);
 
         // Begin non-blocking double-buffered OpenGL timer query
         let q_cur = (self.frame_count % 2) as usize;
@@ -1959,6 +2008,90 @@ impl SceneRenderer {
     /// Latest per-frame render & optimization statistics.
     pub fn stats(&self) -> RenderStats {
         self.stats
+    }
+
+    /// Build a visibility mask of texture indices referenced by currently visible
+    /// (`effective_visible && alpha > 0.001`) layers (base material + visible effect passes +
+    /// particle emitters), and update ONLY those animated textures.
+    fn update_visible_animated_textures(&mut self, dt: f32) {
+        let tex_count = self.tex_store.len();
+        self.active_tex_mask.resize(tex_count, false);
+        self.active_tex_mask.fill(false);
+
+        {
+            let st = self.script_engine.state();
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if !layer.effective_visible {
+                    continue;
+                }
+                let sl = st.layers.get(layer_idx);
+                let alpha = sl.map(|s| s.alpha).unwrap_or(1.0);
+                if alpha <= 0.001 {
+                    continue;
+                }
+
+                match &layer.payload {
+                    LayerPayload::Image(img_rt) => {
+                        for b in &img_rt.textures {
+                            if let TexBinding::Asset(idx) = *b
+                                && idx < tex_count
+                            {
+                                self.active_tex_mask[idx] = true;
+                            }
+                        }
+                        for (ei, eff) in img_rt.effects.iter().enumerate() {
+                            let eff_vis = sl
+                                .and_then(|s| s.effects.get(ei))
+                                .map(|e| e.visible)
+                                .unwrap_or(eff.visible_default);
+                            if !eff_vis {
+                                continue;
+                            }
+                            for pass in &eff.passes {
+                                for b in &pass.textures {
+                                    if let TexBinding::Asset(idx) = *b
+                                        && idx < tex_count
+                                    {
+                                        self.active_tex_mask[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LayerPayload::Text(text_rt) => {
+                        for (ei, eff) in text_rt.effects.iter().enumerate() {
+                            let eff_vis = sl
+                                .and_then(|s| s.effects.get(ei))
+                                .map(|e| e.visible)
+                                .unwrap_or(eff.visible_default);
+                            if !eff_vis {
+                                continue;
+                            }
+                            for pass in &eff.passes {
+                                for b in &pass.textures {
+                                    if let TexBinding::Asset(idx) = *b
+                                        && idx < tex_count
+                                    {
+                                        self.active_tex_mask[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LayerPayload::Particle(emitters) => {
+                        for em in emitters {
+                            if em.tex_idx < tex_count {
+                                self.active_tex_mask[em.tex_idx] = true;
+                            }
+                        }
+                    }
+                    LayerPayload::Group => {}
+                }
+            }
+        }
+
+        self.tex_store
+            .update_active(&self.gl, dt, &self.active_tex_mask);
     }
 
     // ------------------------------------------------------------------------
@@ -3600,6 +3733,11 @@ impl SceneRenderer {
             let LayerPayload::Text(ref mut text_rt) = self.layers[layer_idx].payload else {
                 return;
             };
+            let eff_pad = if text_rt.effects.is_empty() {
+                Vec2::ZERO
+            } else {
+                text_rt.padding
+            };
             let changed = text_rt.renderer.update_if_needed(
                 &self.gl,
                 text_str,
@@ -3608,7 +3746,8 @@ impl SceneRenderer {
                 world_scale,
                 halign,
                 valign,
-                text_rt.padding,
+                eff_pad,
+                text_rt.limit_width,
                 text_rt.opaque_bg,
                 text_rt.bg_color,
             );
@@ -3617,11 +3756,10 @@ impl SceneRenderer {
                     self.fbo_pool.release(old);
                 }
             }
-            let sz = if text_rt.size.x > 1.0 && text_rt.size.y > 1.0 {
-                text_rt.size
-            } else {
-                Vec2::new(text_rt.renderer.width as f32, text_rt.renderer.height as f32)
-            };
+            let sz = Vec2::new(
+                text_rt.renderer.width.max(1) as f32,
+                text_rt.renderer.height.max(1) as f32,
+            );
             let any_vis = text_rt
                 .effects
                 .iter()
@@ -4496,7 +4634,7 @@ fn load_image_layer(
         if t.gif_width > 0 && t.gif_height > 0 && !t.sprite_frames.is_empty() {
             Vec2::new(t.gif_width as f32, t.gif_height as f32)
         } else {
-            Vec2::new(t.img_width.max(1) as f32, t.img_height.max(1) as f32)
+            Vec2::new(t.native_width.max(1) as f32, t.native_height.max(1) as f32)
         }
     } else if model.solid_layer || img.solid {
         Vec2::new(ortho_w, ortho_h)
@@ -5073,6 +5211,11 @@ fn load_text_layer(
     let mut renderer = TextRenderer::new(gl, resolver, &tobj.font)?;
     let init_text = tobj.text.resolve(props);
     let pointsize = tobj.pointsize.resolve(props);
+    let eff_pad = if tobj.effects.is_empty() {
+        Vec2::ZERO
+    } else {
+        tobj.padding_xy
+    };
     renderer.update_if_needed(
         gl,
         &init_text,
@@ -5081,7 +5224,8 @@ fn load_text_layer(
         layer_scale,
         &tobj.horizontal_align,
         &tobj.vertical_align,
-        tobj.padding,
+        eff_pad,
+        tobj.limit_width,
         tobj.opaque_background,
         tobj.background_color,
     );
@@ -5104,7 +5248,8 @@ fn load_text_layer(
         renderer,
         pointsize_default: pointsize,
         size: tobj.size,
-        padding: tobj.padding,
+        padding: tobj.padding_xy,
+        limit_width: tobj.limit_width,
         opaque_bg: tobj.opaque_background,
         bg_color: tobj.background_color,
         brightness_default: tobj.brightness.resolve(props),

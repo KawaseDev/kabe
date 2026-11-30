@@ -76,10 +76,115 @@ pub struct ImportedDmaBuf {
     pub height: u32,
 }
 
+/// Cloneable, zero-lifetime handle for importing VA-API DMABUF frames directly into
+/// OpenGL `GL_TEXTURE_2D` via `EGL_EXT_image_dma_buf_import` + `GL_OES_EGL_image`.
+#[derive(Clone)]
+pub struct EglDmaBufImporter {
+    _egl: Arc<egl::DynamicInstance<egl::EGL1_4>>,
+    display_ptr: *mut c_void,
+    egl_create_image_khr: EglCreateImageKhrFn,
+    egl_destroy_image_khr: EglDestroyImageKhrFn,
+    gl_egl_image_target_tex2d: GlEglImageTargetTexture2dOesFn,
+}
+
+impl std::fmt::Debug for EglDmaBufImporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EglDmaBufImporter")
+            .field("display_ptr", &self.display_ptr)
+            .finish()
+    }
+}
+
+impl EglDmaBufImporter {
+    /// Import a single-plane RGB VA-API DMABUF frame (e.g. `XR24` / `AR24`) directly into
+    /// an existing OpenGL `GL_TEXTURE_2D` texture object without any CPU copy or mipmap gen.
+    ///
+    /// Returns the newly created `EGLImageKHR` handle on success. Callers MUST keep both
+    /// the returned `EGLImageKHR` and the backing [`DmaBufFrame`] alive while the GPU may
+    /// sample from `tex`, and destroy the previous image via [`Self::destroy_image`] only
+    /// AFTER a new image has been bound (or the texture has been deleted).
+    pub fn import_dmabuf_into_tex2d(
+        &self,
+        gl: &glow::Context,
+        tex: glow::Texture,
+        dmabuf: &DmaBufFrame,
+        flags: wpe_formats::TexFlags,
+    ) -> Result<*mut c_void> {
+        if dmabuf.planes.len() != 1 || dmabuf.fds.is_empty() {
+            bail!(
+                "GL_TEXTURE_2D DMABUF import requires single-plane RGB format (got fourcc={}, planes={})",
+                dmabuf.fourcc_str(),
+                dmabuf.planes.len()
+            );
+        }
+
+        let attrs = build_dmabuf_egl_attrs(dmabuf)?;
+        let egl_image = unsafe {
+            (self.egl_create_image_khr)(
+                self.display_ptr,
+                std::ptr::null_mut(),
+                EGL_LINUX_DMA_BUF_EXT,
+                std::ptr::null_mut(),
+                attrs.as_ptr(),
+            )
+        };
+        if egl_image.is_null() {
+            bail!(
+                "eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT, fourcc={}) failed",
+                dmabuf.fourcc_str()
+            );
+        }
+
+        let wrap = if flags.contains(wpe_formats::TexFlags::CLAMP_UVS_BORDER) {
+            glow::CLAMP_TO_BORDER as i32
+        } else if flags.contains(wpe_formats::TexFlags::CLAMP_UVS) {
+            glow::CLAMP_TO_EDGE as i32
+        } else {
+            glow::REPEAT as i32
+        };
+        let filter = if flags.contains(wpe_formats::TexFlags::NO_INTERPOLATION) {
+            glow::NEAREST as i32
+        } else {
+            glow::LINEAR as i32
+        };
+
+        unsafe {
+            while gl.get_error() != glow::NO_ERROR {}
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap);
+            (self.gl_egl_image_target_tex2d)(glow::TEXTURE_2D, egl_image);
+            let err = gl.get_error();
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            if err != glow::NO_ERROR {
+                (self.egl_destroy_image_khr)(self.display_ptr, egl_image);
+                bail!(
+                    "glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, fourcc={}) failed with GL error 0x{err:x}",
+                    dmabuf.fourcc_str()
+                );
+            }
+        }
+
+        Ok(egl_image)
+    }
+
+    /// Destroy an `EGLImageKHR` handle returned by [`Self::import_dmabuf_into_tex2d`].
+    pub fn destroy_image(&self, egl_image: *mut c_void) {
+        if !egl_image.is_null() {
+            unsafe {
+                (self.egl_destroy_image_khr)(self.display_ptr, egl_image);
+            }
+        }
+    }
+}
+
 /// OpenGL 4.5+ Core EGL context manager supporting both Wayland window surfaces
 /// and surfaceless/headless offscreen rendering.
 pub struct EglContext {
-    egl: egl::DynamicInstance<egl::EGL1_4>,
+    egl: Arc<egl::DynamicInstance<egl::EGL1_4>>,
     display: egl::Display,
     config: egl::Config,
     context: egl::Context,
@@ -212,7 +317,7 @@ impl EglContext {
             });
 
         Ok(Self {
-            egl: egl_inst,
+            egl: Arc::new(egl_inst),
             display,
             config,
             context,
@@ -281,6 +386,19 @@ impl EglContext {
         self.surfaceless
     }
 
+    /// Return a cloneable zero-copy DMABUF -> `EGLImageKHR` -> `GL_TEXTURE_2D` importer
+    /// when the active EGL/OpenGL driver exposes `eglCreateImageKHR`, `eglDestroyImageKHR`,
+    /// and `glEGLImageTargetTexture2DOES`.
+    pub fn dmabuf_importer(&self) -> Option<EglDmaBufImporter> {
+        Some(EglDmaBufImporter {
+            _egl: Arc::clone(&self.egl),
+            display_ptr: self.display.as_ptr(),
+            egl_create_image_khr: self.egl_create_image_khr?,
+            egl_destroy_image_khr: self.egl_destroy_image_khr?,
+            gl_egl_image_target_tex2d: self.gl_egl_image_target_tex2d?,
+        })
+    }
+
     /// Import a VA-API zero-copy DMABUF frame into an OpenGL texture using
     /// `eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT)` + `glEGLImageTargetTexture2DOES`.
     ///
@@ -299,74 +417,7 @@ impl EglContext {
             .gl_egl_image_target_tex2d
             .ok_or_else(|| anyhow!("glEGLImageTargetTexture2DOES unavailable"))?;
 
-        if dmabuf.planes.is_empty() || dmabuf.fds.is_empty() {
-            bail!("DMABUF frame has no planes/fds");
-        }
-
-        const PLANE_KEYS: [(egl::Int, egl::Int, egl::Int, egl::Int, egl::Int); 4] = [
-            (
-                EGL_DMA_BUF_PLANE0_FD_EXT,
-                EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-                EGL_DMA_BUF_PLANE0_PITCH_EXT,
-                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
-                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-            ),
-            (
-                EGL_DMA_BUF_PLANE1_FD_EXT,
-                EGL_DMA_BUF_PLANE1_OFFSET_EXT,
-                EGL_DMA_BUF_PLANE1_PITCH_EXT,
-                EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
-                EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
-            ),
-            (
-                EGL_DMA_BUF_PLANE2_FD_EXT,
-                EGL_DMA_BUF_PLANE2_OFFSET_EXT,
-                EGL_DMA_BUF_PLANE2_PITCH_EXT,
-                EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
-                EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
-            ),
-            (
-                EGL_DMA_BUF_PLANE3_FD_EXT,
-                EGL_DMA_BUF_PLANE3_OFFSET_EXT,
-                EGL_DMA_BUF_PLANE3_PITCH_EXT,
-                EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
-                EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
-            ),
-        ];
-
-        let mut attrs: Vec<egl::Int> = Vec::with_capacity(6 + dmabuf.planes.len() * 10 + 1);
-        attrs.extend_from_slice(&[
-            EGL_WIDTH,
-            dmabuf.width as egl::Int,
-            EGL_HEIGHT,
-            dmabuf.height as egl::Int,
-            EGL_LINUX_DRM_FOURCC_EXT,
-            dmabuf.fourcc as egl::Int,
-        ]);
-
-        for (idx, plane) in dmabuf.planes.iter().take(4).enumerate() {
-            let Some(fd) = dmabuf.fds.get(plane.fd_index) else {
-                bail!("DMABUF plane {idx} fd_index {} out of bounds", plane.fd_index);
-            };
-            let (k_fd, k_off, k_pitch, k_mod_lo, k_mod_hi) = PLANE_KEYS[idx];
-            attrs.extend_from_slice(&[
-                k_fd,
-                fd.as_raw_fd(),
-                k_off,
-                plane.offset as egl::Int,
-                k_pitch,
-                plane.stride as egl::Int,
-            ]);
-            if plane.modifier != DRM_FORMAT_MOD_INVALID {
-                attrs.extend_from_slice(&[
-                    k_mod_lo,
-                    (plane.modifier & 0xFFFF_FFFF) as egl::Int,
-                    k_mod_hi,
-                    (plane.modifier >> 32) as egl::Int,
-                ]);
-            }
-        }
-        attrs.push(egl::NONE);
+        let attrs = build_dmabuf_egl_attrs(dmabuf)?;
 
         let egl_image = unsafe {
             create_image(
@@ -455,6 +506,81 @@ impl Drop for EglContext {
         let _ = self.egl.destroy_context(self.display, self.context);
         let _ = self.egl.terminate(self.display);
     }
+}
+
+fn build_dmabuf_egl_attrs(dmabuf: &DmaBufFrame) -> Result<Vec<egl::Int>> {
+    if dmabuf.planes.is_empty() || dmabuf.fds.is_empty() {
+        bail!("DMABUF frame has no planes/fds");
+    }
+
+    const PLANE_KEYS: [(egl::Int, egl::Int, egl::Int, egl::Int, egl::Int); 4] = [
+        (
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        ),
+        (
+            EGL_DMA_BUF_PLANE1_FD_EXT,
+            EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+            EGL_DMA_BUF_PLANE1_PITCH_EXT,
+            EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+            EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        ),
+        (
+            EGL_DMA_BUF_PLANE2_FD_EXT,
+            EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+            EGL_DMA_BUF_PLANE2_PITCH_EXT,
+            EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+            EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        ),
+        (
+            EGL_DMA_BUF_PLANE3_FD_EXT,
+            EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+            EGL_DMA_BUF_PLANE3_PITCH_EXT,
+            EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+            EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+        ),
+    ];
+
+    let mut attrs: Vec<egl::Int> = Vec::with_capacity(6 + dmabuf.planes.len() * 10 + 1);
+    attrs.extend_from_slice(&[
+        EGL_WIDTH,
+        dmabuf.width as egl::Int,
+        EGL_HEIGHT,
+        dmabuf.height as egl::Int,
+        EGL_LINUX_DRM_FOURCC_EXT,
+        dmabuf.fourcc as egl::Int,
+    ]);
+
+    for (idx, plane) in dmabuf.planes.iter().take(4).enumerate() {
+        let Some(fd) = dmabuf.fds.get(plane.fd_index) else {
+            bail!(
+                "DMABUF plane {idx} fd_index {} out of bounds",
+                plane.fd_index
+            );
+        };
+        let (k_fd, k_off, k_pitch, k_mod_lo, k_mod_hi) = PLANE_KEYS[idx];
+        attrs.extend_from_slice(&[
+            k_fd,
+            fd.as_raw_fd(),
+            k_off,
+            plane.offset as egl::Int,
+            k_pitch,
+            plane.stride as egl::Int,
+        ]);
+        if plane.modifier != DRM_FORMAT_MOD_INVALID {
+            attrs.extend_from_slice(&[
+                k_mod_lo,
+                (plane.modifier & 0xFFFF_FFFF) as egl::Int,
+                k_mod_hi,
+                (plane.modifier >> 32) as egl::Int,
+            ]);
+        }
+    }
+    attrs.push(egl::NONE);
+    Ok(attrs)
 }
 
 fn load_egl() -> Result<egl::DynamicInstance<egl::EGL1_4>> {

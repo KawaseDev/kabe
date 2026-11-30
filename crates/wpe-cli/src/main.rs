@@ -357,6 +357,7 @@ fn cmd_headless_render(
                 disable_mouse: args.disable_mouse,
                 disable_parallax: args.disable_parallax,
                 prefer_vaapi: true,
+                dmabuf_importer: egl.dmabuf_importer(),
             };
 
             let mut renderer = SceneRenderer::load(
@@ -719,6 +720,7 @@ fn verify_single_scene(
             disable_mouse: args.disable_mouse,
             disable_parallax: args.disable_parallax,
             prefer_vaapi: true,
+            dmabuf_importer: egl.dmabuf_importer(),
         };
 
         let mut renderer =
@@ -1268,6 +1270,7 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
         disable_mouse: args.disable_mouse,
         disable_parallax: args.disable_parallax,
         prefer_vaapi: true,
+        dmabuf_importer: egl_ctx.as_ref().and_then(|e| e.dmabuf_importer()),
     };
 
     let now = Instant::now();

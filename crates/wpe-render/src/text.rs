@@ -230,6 +230,7 @@ fn ft_face_metrics(face: FtFace, px_height: u32) -> FtMetrics {
 }
 
 #[cfg(target_pointer_width = "64")]
+#[allow(clippy::too_many_arguments)]
 fn ft_rasterize_text(
     primary: &FtFaceHandle,
     fallback_cjk: Option<&FtFaceHandle>,
@@ -237,12 +238,14 @@ fn ft_rasterize_text(
     px_height: u32,
     target_w: u32,
     target_h: u32,
-    pad: f32,
+    pad_x: f32,
+    pad_y: f32,
+    limit_width: bool,
     halign: &str,
     valign: &str,
     opaque_bg: bool,
     bg_color: Vec3,
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
     let rt_mutex = ft_runtime()?;
     let rt = rt_mutex.lock().ok()?;
     let px = px_height.clamp(4, 1024);
@@ -268,11 +271,14 @@ fn ft_rasterize_text(
         text.split('\n').collect()
     };
 
-    let mut laid_lines: Vec<(f32, Vec<RenderedGlyph>)> = Vec::with_capacity(lines_raw.len());
+    // (effective_line_w, left_shift, glyphs)
+    let mut laid_lines: Vec<(f32, f32, Vec<RenderedGlyph>)> = Vec::with_capacity(lines_raw.len());
     let mut max_line_w = 0.0f32;
 
     for line in &lines_raw {
         let mut cursor_x = 0.0f32;
+        let mut min_ink_x = 0.0f32;
+        let mut max_ink_x = 0.0f32;
         let mut glyphs = Vec::with_capacity(line.len());
         let mut prev_primary_gid: c_uint = 0;
 
@@ -338,6 +344,11 @@ fn ft_rasterize_text(
                 let bitmap_top = read_unaligned_at::<i32>(slot_ptr, ft_abi::SLOT_BITMAP_TOP_OFF);
 
                 if width > 0 && rows > 0 && !buf_ptr.is_null() {
+                    let gx0_f = cursor_x + (bitmap_left as f32);
+                    let gx1_f = gx0_f + (width as f32);
+                    min_ink_x = min_ink_x.min(gx0_f);
+                    max_ink_x = max_ink_x.max(gx1_f);
+
                     let mut cov = vec![0u8; width * rows];
                     let abs_pitch = pitch.unsigned_abs() as usize;
                     for y in 0..rows {
@@ -378,8 +389,10 @@ fn ft_rasterize_text(
                 cursor_x += adv_x;
             }
         }
-        max_line_w = max_line_w.max(cursor_x);
-        laid_lines.push((cursor_x, glyphs));
+        let left_shift = (-min_ink_x).max(0.0);
+        let eff_line_w = max_ink_x.max(cursor_x) + left_shift;
+        max_line_w = max_line_w.max(eff_line_w);
+        laid_lines.push((eff_line_w, left_shift, glyphs));
     }
 
     drop(rt);
@@ -389,16 +402,25 @@ fn ft_rasterize_text(
     } else {
         (laid_lines.len() as f32) * metrics.line_height
     };
-    let tex_w = if target_w > 0 {
-        target_w
+    let needed_w = ((max_line_w + pad_x * 2.0).ceil() as u32).max(2);
+    let needed_h = ((text_block_h + pad_y * 2.0).ceil() as u32).max(2);
+
+    let raw_w = if target_w > 0 {
+        if limit_width {
+            target_w
+        } else {
+            target_w.max(needed_w)
+        }
     } else {
-        ((max_line_w + pad * 2.0).ceil() as u32).clamp(2, 2048)
+        needed_w
     };
-    let tex_h = if target_h > 0 {
-        target_h
+    let raw_h = if target_h > 0 {
+        target_h.max(needed_h)
     } else {
-        ((text_block_h + pad * 2.0).ceil() as u32).clamp(2, 2048)
+        needed_h
     };
+    let tex_w = raw_w.clamp(2, 2048);
+    let tex_h = raw_h.clamp(2, 2048);
 
     let mut pixels = vec![0u8; (tex_w as usize) * (tex_h as usize) * 4];
     if opaque_bg {
@@ -413,20 +435,17 @@ fn ft_rasterize_text(
         }
     }
 
-    let inner_pad_x = if target_w > 0 { 0.0 } else { pad };
-    let inner_pad_y = if target_h > 0 { 0.0 } else { pad };
-
     let start_y = match valign.to_ascii_lowercase().as_str() {
-        "top" => inner_pad_y,
-        "bottom" => ((tex_h as f32) - inner_pad_y - text_block_h).max(0.0),
+        "top" => pad_y,
+        "bottom" => ((tex_h as f32) - pad_y - text_block_h).max(0.0),
         _ => (((tex_h as f32) - text_block_h) * 0.5).max(0.0),
     };
 
-    for (line_idx, (line_w, glyphs)) in laid_lines.into_iter().enumerate() {
+    for (line_idx, (line_w, left_shift, glyphs)) in laid_lines.into_iter().enumerate() {
         let start_x = match halign.to_ascii_lowercase().as_str() {
-            "left" => inner_pad_x,
-            "right" => ((tex_w as f32) - inner_pad_x - line_w).max(0.0),
-            _ => (((tex_w as f32) - line_w) * 0.5).max(0.0),
+            "left" => pad_x + left_shift,
+            "right" => ((tex_w as f32) - pad_x - line_w + left_shift).max(0.0),
+            _ => (((tex_w as f32) - line_w) * 0.5 + left_shift).max(0.0),
         };
         let baseline_y = start_y + (line_idx as f32) * metrics.line_height + metrics.ascent;
 
@@ -471,7 +490,7 @@ fn ft_rasterize_text(
         }
     }
 
-    Some((tex_w, tex_h, pixels))
+    Some((tex_w, tex_h, raw_w, raw_h, pixels))
 }
 
 // ============================================================================
@@ -621,6 +640,9 @@ pub struct TextRenderer {
     last_valign: String,
     last_target_w: u32,
     last_target_h: u32,
+    last_pad_x: f32,
+    last_pad_y: f32,
+    last_limit_width: bool,
     initialized: bool,
 }
 
@@ -714,6 +736,9 @@ impl TextRenderer {
             last_valign: String::new(),
             last_target_w: 0,
             last_target_h: 0,
+            last_pad_x: -1.0,
+            last_pad_y: -1.0,
+            last_limit_width: false,
             initialized: false,
         })
     }
@@ -721,6 +746,8 @@ impl TextRenderer {
     /// Rasterize and upload text pixels ONLY if text/pointsize/scale/alignment/size changed.
     /// `layer_scale` controls supersampling (`max(scale.x, scale.y).clamp(1.0, 4.0)`) so scaled
     /// text layers (e.g. clocks scaled 2.5x on 4K) stay razor sharp with trilinear mipmaps.
+    /// When `limit_width` is `false`, canvas width automatically expands to fit all glyphs plus
+    /// `padding` (`self.width` / `self.height` are updated to the resulting logical box size).
     /// Returns `true` if the GPU texture was updated.
     #[allow(clippy::too_many_arguments)]
     pub fn update_if_needed(
@@ -732,7 +759,8 @@ impl TextRenderer {
         layer_scale: Vec2,
         halign: &str,
         valign: &str,
-        padding: f32,
+        padding: Vec2,
+        limit_width: bool,
         opaque_bg: bool,
         bg_color: Vec3,
     ) -> bool {
@@ -750,6 +778,16 @@ impl TextRenderer {
             (target_size.y.round() as u32).clamp(1, 2048)
         } else {
             0
+        };
+        let pad_logical_x = if padding.x.is_finite() {
+            padding.x.clamp(0.0, 256.0)
+        } else {
+            0.0
+        };
+        let pad_logical_y = if padding.y.is_finite() {
+            padding.y.clamp(0.0, 256.0)
+        } else {
+            0.0
         };
 
         let raw_ss = if layer_scale.is_finite() {
@@ -775,6 +813,9 @@ impl TextRenderer {
             && self.last_valign == valign
             && self.last_target_w == target_w
             && self.last_target_h == target_h
+            && (self.last_pad_x - pad_logical_x).abs() < 0.05
+            && (self.last_pad_y - pad_logical_y).abs() < 0.05
+            && self.last_limit_width == limit_width
         {
             return false;
         }
@@ -789,29 +830,36 @@ impl TextRenderer {
         self.last_valign.push_str(valign);
         self.last_target_w = target_w;
         self.last_target_h = target_h;
+        self.last_pad_x = pad_logical_x;
+        self.last_pad_y = pad_logical_y;
+        self.last_limit_width = limit_width;
         self.initialized = true;
 
         let base_px = (pt * WE_POINTSIZE_TO_PX).clamp(6.0, 1024.0);
-        let raster_px = (base_px * ss).clamp(6.0, 1024.0);
-        let raster_target_w = if target_w > 0 {
-            ((target_w as f32) * ss).round().clamp(2.0, 2048.0) as u32
-        } else {
-            0
-        };
-        let raster_target_h = if target_h > 0 {
-            ((target_h as f32) * ss).round().clamp(2.0, 2048.0) as u32
-        } else {
-            0
-        };
-        let pad = (padding.clamp(0.0, 256.0)) * ss;
+        let mut ss_used = ss;
 
-        let rasterized = self
-            .rasterize_freetype(
+        let rasterize_at = |s: f32| -> Option<(u32, u32, u32, u32, u32, u32, Vec<u8>)> {
+            let r_px = (base_px * s).clamp(6.0, 1024.0);
+            let r_tw = if target_w > 0 {
+                ((target_w as f32) * s).round().clamp(2.0, 2048.0) as u32
+            } else {
+                0
+            };
+            let r_th = if target_h > 0 {
+                ((target_h as f32) * s).round().clamp(2.0, 2048.0) as u32
+            } else {
+                0
+            };
+            let r_px_x = pad_logical_x * s;
+            let r_px_y = pad_logical_y * s;
+            self.rasterize_freetype(
                 text,
-                raster_px.round() as u32,
-                raster_target_w,
-                raster_target_h,
-                pad,
+                r_px.round() as u32,
+                r_tw,
+                r_th,
+                r_px_x,
+                r_px_y,
+                limit_width,
                 halign,
                 valign,
                 opaque_bg,
@@ -820,20 +868,43 @@ impl TextRenderer {
             .or_else(|| {
                 self.rasterize_rusttype(
                     text,
-                    raster_px,
-                    raster_target_w,
-                    raster_target_h,
-                    pad,
+                    r_px,
+                    r_tw,
+                    r_th,
+                    r_px_x,
+                    r_px_y,
+                    limit_width,
                     halign,
                     valign,
                     opaque_bg,
                     bg_color,
                 )
-            });
+            })
+            .map(|(tw, th, rw, rh, px)| (tw, th, rw, rh, r_tw, r_th, px))
+        };
 
-        let Some((tex_w, tex_h, pixels)) = rasterized else {
+        let Some((mut tex_w, mut tex_h, raw_w, raw_h, mut raster_target_w, mut raster_target_h, mut pixels)) =
+            rasterize_at(ss_used)
+        else {
             return false;
         };
+
+        // If unclipped supersampled text exceeded the 2048px GPU cap, re-rasterize with a lower
+        // supersample factor so every single glyph still fits inside 2048px with zero clipping!
+        if !limit_width && ss_used > 1.0 && (raw_w > 2048 || raw_h > 2048) {
+            let max_raw = raw_w.max(raw_h) as f32;
+            let down = (ss_used * (2044.0 / max_raw)).clamp(1.0, ss_used);
+            if down < ss_used - 0.01 {
+                if let Some((tw2, th2, _, _, rtw2, rth2, px2)) = rasterize_at(down) {
+                    ss_used = down;
+                    tex_w = tw2;
+                    tex_h = th2;
+                    raster_target_w = rtw2;
+                    raster_target_h = rth2;
+                    pixels = px2;
+                }
+            }
+        }
 
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
@@ -875,15 +946,15 @@ impl TextRenderer {
 
         self.tex_width = tex_w;
         self.tex_height = tex_h;
-        self.width = if target_w > 0 {
+        self.width = if target_w > 0 && tex_w == raster_target_w {
             target_w
         } else {
-            ((tex_w as f32) / ss).round().max(1.0) as u32
+            ((tex_w as f32) / ss_used).round().max(1.0) as u32
         };
-        self.height = if target_h > 0 {
+        self.height = if target_h > 0 && tex_h == raster_target_h {
             target_h
         } else {
-            ((tex_h as f32) / ss).round().max(1.0) as u32
+            ((tex_h as f32) / ss_used).round().max(1.0) as u32
         };
         true
     }
@@ -896,12 +967,14 @@ impl TextRenderer {
         px_height: u32,
         target_w: u32,
         target_h: u32,
-        pad: f32,
+        pad_x: f32,
+        pad_y: f32,
+        limit_width: bool,
         halign: &str,
         valign: &str,
         opaque_bg: bool,
         bg_color: Vec3,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+    ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
         let primary = self.ft_primary.as_ref()?;
         ft_rasterize_text(
             primary,
@@ -910,7 +983,9 @@ impl TextRenderer {
             px_height,
             target_w,
             target_h,
-            pad,
+            pad_x,
+            pad_y,
+            limit_width,
             halign,
             valign,
             opaque_bg,
@@ -926,12 +1001,14 @@ impl TextRenderer {
         _px_height: u32,
         _target_w: u32,
         _target_h: u32,
-        _pad: f32,
+        _pad_x: f32,
+        _pad_y: f32,
+        _limit_width: bool,
         _halign: &str,
         _valign: &str,
         _opaque_bg: bool,
         _bg_color: Vec3,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+    ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
         None
     }
 
@@ -942,12 +1019,14 @@ impl TextRenderer {
         px_height: f32,
         target_w: u32,
         target_h: u32,
-        pad: f32,
+        pad_x: f32,
+        pad_y: f32,
+        limit_width: bool,
         halign: &str,
         valign: &str,
         opaque_bg: bool,
         bg_color: Vec3,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+    ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
         let primary = self.rt_primary.as_ref()?;
         let scale = Scale::uniform(px_height);
         let v_metrics = primary.v_metrics(scale);
@@ -959,12 +1038,14 @@ impl TextRenderer {
             text.split('\n').collect()
         };
 
-        let mut laid_lines: Vec<(f32, Vec<rusttype::PositionedGlyph<'_>>)> =
+        let mut laid_lines: Vec<(f32, f32, Vec<rusttype::PositionedGlyph<'_>>)> =
             Vec::with_capacity(lines_raw.len());
         let mut max_line_w = 0.0f32;
 
         for line in &lines_raw {
             let mut cursor_x = 0.0f32;
+            let mut min_ink_x = 0.0f32;
+            let mut max_ink_x = 0.0f32;
             let mut glyphs = Vec::with_capacity(line.len());
             let mut prev_primary_id = None;
             for ch in line.chars() {
@@ -990,24 +1071,39 @@ impl TextRenderer {
                 let scaled = base_g.scaled(scale);
                 let h_metrics = scaled.h_metrics();
                 let positioned = scaled.positioned(point(cursor_x, v_metrics.ascent));
+                if let Some(bb) = positioned.pixel_bounding_box() {
+                    min_ink_x = min_ink_x.min(bb.min.x as f32);
+                    max_ink_x = max_ink_x.max(bb.max.x as f32);
+                }
                 cursor_x += h_metrics.advance_width;
                 glyphs.push(positioned);
             }
-            max_line_w = max_line_w.max(cursor_x);
-            laid_lines.push((cursor_x, glyphs));
+            let left_shift = (-min_ink_x).max(0.0);
+            let eff_line_w = max_ink_x.max(cursor_x) + left_shift;
+            max_line_w = max_line_w.max(eff_line_w);
+            laid_lines.push((eff_line_w, left_shift, glyphs));
         }
 
         let total_text_h = (laid_lines.len() as f32) * line_height;
-        let tex_w = if target_w > 0 {
-            target_w
+        let needed_w = ((max_line_w + pad_x * 2.0).ceil() as u32).max(2);
+        let needed_h = ((total_text_h + pad_y * 2.0).ceil() as u32).max(2);
+
+        let raw_w = if target_w > 0 {
+            if limit_width {
+                target_w
+            } else {
+                target_w.max(needed_w)
+            }
         } else {
-            ((max_line_w + pad * 2.0).ceil() as u32).clamp(2, 2048)
+            needed_w
         };
-        let tex_h = if target_h > 0 {
-            target_h
+        let raw_h = if target_h > 0 {
+            target_h.max(needed_h)
         } else {
-            ((total_text_h + pad * 2.0).ceil() as u32).clamp(2, 2048)
+            needed_h
         };
+        let tex_w = raw_w.clamp(2, 2048);
+        let tex_h = raw_h.clamp(2, 2048);
 
         let mut pixels = vec![0u8; (tex_w as usize) * (tex_h as usize) * 4];
         if opaque_bg {
@@ -1022,20 +1118,17 @@ impl TextRenderer {
             }
         }
 
-        let inner_pad_x = if target_w > 0 { 0.0 } else { pad };
-        let inner_pad_y = if target_h > 0 { 0.0 } else { pad };
-
         let start_y = match valign.to_ascii_lowercase().as_str() {
-            "top" => inner_pad_y,
-            "bottom" => ((tex_h as f32) - inner_pad_y - total_text_h).max(0.0),
+            "top" => pad_y,
+            "bottom" => ((tex_h as f32) - pad_y - total_text_h).max(0.0),
             _ => (((tex_h as f32) - total_text_h) * 0.5).max(0.0),
         };
 
-        for (line_idx, (line_w, glyphs)) in laid_lines.into_iter().enumerate() {
+        for (line_idx, (line_w, left_shift, glyphs)) in laid_lines.into_iter().enumerate() {
             let start_x = match halign.to_ascii_lowercase().as_str() {
-                "left" => inner_pad_x,
-                "right" => ((tex_w as f32) - inner_pad_x - line_w).max(0.0),
-                _ => (((tex_w as f32) - line_w) * 0.5).max(0.0),
+                "left" => pad_x + left_shift,
+                "right" => ((tex_w as f32) - pad_x - line_w + left_shift).max(0.0),
+                _ => (((tex_w as f32) - line_w) * 0.5 + left_shift).max(0.0),
             };
             let line_y = start_y + (line_idx as f32) * line_height;
 
@@ -1076,7 +1169,7 @@ impl TextRenderer {
             }
         }
 
-        Some((tex_w, tex_h, pixels))
+        Some((tex_w, tex_h, raw_w, raw_h, pixels))
     }
 
     pub fn destroy(&self, gl: &glow::Context) {

@@ -23,10 +23,12 @@
 
 #include <va/va.h>
 #include <va/va_drmcommon.h>
+#include <va/va_vpp.h>
 
 #define WPE_AVIO_BUF_SIZE (64 * 1024)
 #define WPE_MAX_DMABUF_OBJECTS 4
 #define WPE_MAX_DMABUF_PLANES 4
+#define WPE_VPP_RING_SIZE 3
 
 typedef struct WpeVideoInfo {
     uint32_t width;
@@ -98,6 +100,17 @@ typedef struct WpeVideoCtx {
     uint32_t width;
     uint32_t height;
     char codec_name[64];
+
+    /* VA-API hardware VPP (NV12/YUV -> BGRX/XRGB8888) for zero-copy Wayland RGB DMABUF */
+    VADisplay vpp_dpy;
+    VAConfigID vpp_cfg;
+    VAContextID vpp_ctx;
+    VASurfaceID vpp_surfaces[WPE_VPP_RING_SIZE];
+    uint32_t vpp_w;
+    uint32_t vpp_h;
+    uint32_t vpp_ring_idx;
+    int vpp_ready;
+    int vpp_failed;
 } WpeVideoCtx;
 
 static pthread_once_t g_ffmpeg_log_once = PTHREAD_ONCE_INIT;
@@ -354,10 +367,189 @@ static int finalize_open(WpeVideoCtx *ctx, int try_vaapi, char *err_buf, size_t 
     return 0;
 }
 
+static void vpp_destroy(WpeVideoCtx *ctx) {
+    if (!ctx || !ctx->vpp_dpy) {
+        return;
+    }
+    if (ctx->vpp_ctx != VA_INVALID_ID) {
+        vaDestroyContext(ctx->vpp_dpy, ctx->vpp_ctx);
+        ctx->vpp_ctx = VA_INVALID_ID;
+    }
+    int any_surf = 0;
+    for (int i = 0; i < WPE_VPP_RING_SIZE; i++) {
+        if (ctx->vpp_surfaces[i] != VA_INVALID_SURFACE) {
+            any_surf = 1;
+            break;
+        }
+    }
+    if (any_surf) {
+        vaDestroySurfaces(ctx->vpp_dpy, ctx->vpp_surfaces, WPE_VPP_RING_SIZE);
+        for (int i = 0; i < WPE_VPP_RING_SIZE; i++) {
+            ctx->vpp_surfaces[i] = VA_INVALID_SURFACE;
+        }
+    }
+    if (ctx->vpp_cfg != VA_INVALID_ID) {
+        vaDestroyConfig(ctx->vpp_dpy, ctx->vpp_cfg);
+        ctx->vpp_cfg = VA_INVALID_ID;
+    }
+    ctx->vpp_dpy = NULL;
+    ctx->vpp_ready = 0;
+    ctx->vpp_w = 0;
+    ctx->vpp_h = 0;
+}
+
+static int vpp_init(WpeVideoCtx *ctx, VADisplay va_dpy, uint32_t w, uint32_t h) {
+    if (ctx->vpp_ready && ctx->vpp_dpy == va_dpy && ctx->vpp_w == w && ctx->vpp_h == h) {
+        return 0;
+    }
+    vpp_destroy(ctx);
+    ctx->vpp_cfg = VA_INVALID_ID;
+    ctx->vpp_ctx = VA_INVALID_ID;
+    for (int i = 0; i < WPE_VPP_RING_SIZE; i++) {
+        ctx->vpp_surfaces[i] = VA_INVALID_SURFACE;
+    }
+
+    VAConfigID cfg = VA_INVALID_ID;
+    VAStatus st = vaCreateConfig(va_dpy, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &cfg);
+    if (st != VA_STATUS_SUCCESS) {
+        ctx->vpp_failed = 1;
+        return -1;
+    }
+
+    VASurfaceAttrib attrs[2];
+    memset(attrs, 0, sizeof(attrs));
+    attrs[0].type = VASurfaceAttribPixelFormat;
+    attrs[0].flags = VA_SURFACE_ATTRIB_SETTABLE;
+    attrs[0].value.type = VAGenericValueTypeInteger;
+    attrs[0].value.value.i = VA_FOURCC_BGRX;
+
+    VASurfaceID surfs[WPE_VPP_RING_SIZE];
+    for (int i = 0; i < WPE_VPP_RING_SIZE; i++) {
+        surfs[i] = VA_INVALID_SURFACE;
+    }
+    st = vaCreateSurfaces(va_dpy, VA_RT_FORMAT_RGB32, w, h, surfs, WPE_VPP_RING_SIZE, attrs, 1);
+    if (st != VA_STATUS_SUCCESS) {
+        attrs[0].value.value.i = VA_FOURCC_BGRA;
+        st = vaCreateSurfaces(va_dpy, VA_RT_FORMAT_RGB32, w, h, surfs, WPE_VPP_RING_SIZE, attrs, 1);
+    }
+    if (st != VA_STATUS_SUCCESS) {
+        vaDestroyConfig(va_dpy, cfg);
+        ctx->vpp_failed = 1;
+        return -1;
+    }
+
+    VAContextID vctx = VA_INVALID_ID;
+    st = vaCreateContext(va_dpy, cfg, (int)w, (int)h, VA_PROGRESSIVE, surfs, WPE_VPP_RING_SIZE, &vctx);
+    if (st != VA_STATUS_SUCCESS) {
+        vaDestroySurfaces(va_dpy, surfs, WPE_VPP_RING_SIZE);
+        vaDestroyConfig(va_dpy, cfg);
+        ctx->vpp_failed = 1;
+        return -1;
+    }
+
+    ctx->vpp_dpy = va_dpy;
+    ctx->vpp_cfg = cfg;
+    ctx->vpp_ctx = vctx;
+    for (int i = 0; i < WPE_VPP_RING_SIZE; i++) {
+        ctx->vpp_surfaces[i] = surfs[i];
+    }
+    ctx->vpp_w = w;
+    ctx->vpp_h = h;
+    ctx->vpp_ring_idx = 0;
+    ctx->vpp_ready = 1;
+    return 0;
+}
+
+static int vpp_convert_to_rgb32(WpeVideoCtx *ctx,
+                                VADisplay va_dpy,
+                                VASurfaceID src_surf,
+                                uint32_t w,
+                                uint32_t h,
+                                VASurfaceID *out_surf) {
+    if (ctx->vpp_failed) {
+        return -1;
+    }
+    if (vpp_init(ctx, va_dpy, w, h) < 0) {
+        return -1;
+    }
+
+    VASurfaceID dst = ctx->vpp_surfaces[ctx->vpp_ring_idx % WPE_VPP_RING_SIZE];
+    ctx->vpp_ring_idx++;
+
+    VARectangle region;
+    region.x = 0;
+    region.y = 0;
+    region.width = (unsigned short)w;
+    region.height = (unsigned short)h;
+
+    VAProcPipelineParameterBuffer param;
+    memset(&param, 0, sizeof(param));
+    param.surface = src_surf;
+    param.surface_region = &region;
+    param.output_region = &region;
+    param.output_background_color = 0xFF000000u;
+
+    switch (ctx->frame->colorspace) {
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+            param.surface_color_standard = VAProcColorStandardBT601;
+            break;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            param.surface_color_standard = VAProcColorStandardBT2020;
+            break;
+        case AVCOL_SPC_BT709:
+        default:
+            param.surface_color_standard = (h >= 720) ? VAProcColorStandardBT709 : VAProcColorStandardBT601;
+            break;
+    }
+    param.input_color_properties.color_range =
+        (ctx->frame->color_range == AVCOL_RANGE_JPEG) ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+    param.output_color_standard = VAProcColorStandardNone;
+    param.output_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+
+    VABufferID param_buf = VA_INVALID_ID;
+    VAStatus st = vaCreateBuffer(va_dpy,
+                                 ctx->vpp_ctx,
+                                 VAProcPipelineParameterBufferType,
+                                 sizeof(param),
+                                 1,
+                                 &param,
+                                 &param_buf);
+    if (st != VA_STATUS_SUCCESS) {
+        ctx->vpp_failed = 1;
+        return -1;
+    }
+
+    st = vaBeginPicture(va_dpy, ctx->vpp_ctx, dst);
+    if (st == VA_STATUS_SUCCESS) {
+        st = vaRenderPicture(va_dpy, ctx->vpp_ctx, &param_buf, 1);
+    }
+    if (st == VA_STATUS_SUCCESS) {
+        st = vaEndPicture(va_dpy, ctx->vpp_ctx);
+    }
+    vaDestroyBuffer(va_dpy, param_buf);
+
+    if (st != VA_STATUS_SUCCESS) {
+        ctx->vpp_failed = 1;
+        return -1;
+    }
+
+    st = vaSyncSurface(va_dpy, dst);
+    if (st != VA_STATUS_SUCCESS) {
+        ctx->vpp_failed = 1;
+        return -1;
+    }
+
+    *out_surf = dst;
+    return 0;
+}
+
 void wpe_vid_close(WpeVideoCtx *ctx) {
     if (!ctx) {
         return;
     }
+    vpp_destroy(ctx);
     if (ctx->sws_ctx) {
         sws_freeContext(ctx->sws_ctx);
         ctx->sws_ctx = NULL;
@@ -652,6 +844,18 @@ static uint32_t va_fourcc_to_drm_fourcc(uint32_t va_fourcc) {
     if (va_fourcc == make_fourcc('Y', 'U', 'Y', '2')) {
         return make_fourcc('Y', 'U', 'Y', 'V');
     }
+    if (va_fourcc == VA_FOURCC_BGRX) {
+        return make_fourcc('X', 'R', '2', '4');
+    }
+    if (va_fourcc == VA_FOURCC_BGRA) {
+        return make_fourcc('A', 'R', '2', '4');
+    }
+    if (va_fourcc == VA_FOURCC_RGBX) {
+        return make_fourcc('X', 'B', '2', '4');
+    }
+    if (va_fourcc == VA_FOURCC_RGBA) {
+        return make_fourcc('A', 'B', '2', '4');
+    }
     return va_fourcc;
 }
 
@@ -724,6 +928,17 @@ int32_t wpe_vid_export_dmabuf(WpeVideoCtx *ctx,
         return -1;
     }
 
+    // Convert NV12/YUV -> native XRGB8888 (XR24) on GPU via VA-API VPP so Wayland
+    // compositors (e.g. Hyprland) receive an RGB DMABUF directly instead of sampling
+    // NV12 plane 0 as a single red R8 channel!
+    VASurfaceID export_surf = surf_id;
+    uint32_t vis_w = (uint32_t)ctx->frame->width;
+    uint32_t vis_h = (uint32_t)ctx->frame->height;
+    VASurfaceID rgb_surf = VA_INVALID_SURFACE;
+    if (vis_w > 0 && vis_h > 0 && vpp_convert_to_rgb32(ctx, va_dpy, surf_id, vis_w, vis_h, &rgb_surf) == 0) {
+        export_surf = rgb_surf;
+    }
+
     VADRMPRIMESurfaceDescriptor prime;
     memset(&prime, 0, sizeof(prime));
     for (int i = 0; i < 4; i++) {
@@ -732,7 +947,7 @@ int32_t wpe_vid_export_dmabuf(WpeVideoCtx *ctx,
 
     int used_composed = 1;
     st = vaExportSurfaceHandle(va_dpy,
-                               surf_id,
+                               export_surf,
                                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
                                VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS,
                                &prime);
@@ -743,7 +958,7 @@ int32_t wpe_vid_export_dmabuf(WpeVideoCtx *ctx,
             prime.objects[i].fd = -1;
         }
         st = vaExportSurfaceHandle(va_dpy,
-                                   surf_id,
+                                   export_surf,
                                    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
                                    VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
                                    &prime);

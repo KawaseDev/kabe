@@ -79,6 +79,11 @@ Shader transpilation compiles 521/521 tested shader pairs (402 Workshop + 119 bu
 sudo pacman -S rust cargo clang ffmpeg libva mesa wayland freetype2
 ```
 
+**Void Linux:**
+```bash
+sudo xbps-install -S rust cargo clang gcc pkg-config ffmpeg6-devel libva-devel wayland-devel MesaLib-devel freetype-devel
+```
+
 **Fedora:**
 ```bash
 sudo dnf install rust cargo clang ffmpeg-free-devel libva-devel mesa-libEGL-devel wayland-devel freetype-devel
@@ -96,6 +101,10 @@ git clone https://github.com/KawaseDev/kabe.git
 cd kabe/packaging/arch
 makepkg -si
 ```
+
+### Void Linux
+
+Prebuilt `x86_64` glibc tarballs are attached to [GitHub Releases](https://github.com/KawaseDev/kabe/releases) (requires runtime packages `ffmpeg6 libva wayland MesaLib freetype`). An `xbps-src` template is also included at [`packaging/void/template`](packaging/void/template).
 
 ### Cargo
 
@@ -179,6 +188,15 @@ kabe --list-properties 2405325321
 | `crates/wpe-render` | OpenGL 4.6 Core + EGL renderer, FBO pool, static layer baker, puppet skinning, FreeType2 text, PulseAudio FFT |
 | `crates/wpe-wayland` | `zwlr_layer_shell_v1`, `zwp_linux_dmabuf_v1`, `wp_viewporter`, `wl_pointer`, hotplug recovery, Hyprland IPC |
 | `crates/wpe-cli` | `kabe` binary entry point, multi-monitor runtime, zero-GL video path, verification tooling |
+
+## GPU Compatibility
+
+- **AMD / Intel (Mesa + VA-API):** Full support, including zero-copy VA-API video decode, VPP scaling, and `EGLImageKHR` video textures. Developed and tested on AMD RDNA 4 (RX 9070 XT, Mesa 26.3).
+- **NVIDIA:** Scene wallpapers use standard `EGL_PLATFORM_WAYLAND_KHR` + OpenGL 4.6 Core and work on NVIDIA Wayland drivers (with `nvidia-drm.modeset=1`). Video wallpapers automatically fall back to software FFmpeg decoding and `wl_shm` presentation because NVIDIA proprietary drivers do not ship native VA-API VPP. Native NVDEC support and NVIDIA testing PRs are welcome.
+
+## Contributing
+
+Contributions, bug reports, and pull requests are welcome. Feel free to open an issue or PR for compositor quirks, NVIDIA/NVDEC video decode support, shader edge cases, or distro packaging.
 
 ## Acknowledgments
 

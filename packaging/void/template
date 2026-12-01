@@ -1,6 +1,6 @@
 # Template file for 'kabe'
 pkgname=kabe
-version=0.1.2
+version=0.1.3
 revision=1
 build_style=cargo
 build_helper=qemu
@@ -12,7 +12,7 @@ maintainer="KawaseDev <https://github.com/KawaseDev>"
 license="MIT"
 homepage="https://github.com/KawaseDev/kabe"
 distfiles="https://github.com/KawaseDev/kabe/archive/refs/tags/v${version}.tar.gz"
-checksum=7088a259ddd0a4219d5dcaacd5e0168dc45ead4ddc82aa7b78495c1a56268544
+checksum=eeb495e991d75852a7f7c8eb97fe3a318e95bcf268d741d3b8bf6f7122796071
 
 do_build() {
 	cargo build --release --locked --target ${RUST_TARGET} -p wpe-cli

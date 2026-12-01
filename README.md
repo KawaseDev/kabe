@@ -15,7 +15,7 @@
 
 ---
 
-`kabe` renders Steam Wallpaper Engine scenes, videos, and presets directly onto Wayland compositors (`zwlr_layer_shell_v1`). It focuses on low GPU load, accurate scene rendering, and drop-in compatibility with existing `linux-wallpaperengine` scripts and frontends.
+`kabe` renders Steam Wallpaper Engine scenes, videos, and presets directly onto Wayland compositors (`zwlr_layer_shell_v1`). Inspired by [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine), it is a from-scratch Rust implementation focused on low GPU load, accurate scene rendering, and drop-in compatibility with existing `linux-wallpaperengine` scripts and frontends.
 
 ## Why kabe
 
@@ -165,6 +165,10 @@ kabe --list-properties 2405325321
 | `crates/wpe-render` | OpenGL 4.6 Core + EGL renderer, FBO pool, static layer baker, puppet skinning, FreeType2 text, PulseAudio FFT |
 | `crates/wpe-wayland` | `zwlr_layer_shell_v1`, `zwp_linux_dmabuf_v1`, `wp_viewporter`, `wl_pointer`, hotplug recovery, Hyprland IPC |
 | `crates/wpe-cli` | `kabe` binary entry point, multi-monitor runtime, zero-GL video path, verification tooling |
+
+## Acknowledgments
+
+Inspired by [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine), which pioneered Wallpaper Engine support on Linux and established the CLI interface that `kabe` maintains compatibility with.
 
 ## Requirements & Legal
 

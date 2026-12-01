@@ -1,0 +1,49 @@
+# Maintainer: KawaseDev <https://github.com/KawaseDev>
+
+pkgname=kabe
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Wayland-native Wallpaper Engine renderer in Rust with zero-copy VA-API video'
+arch=('x86_64' 'aarch64')
+url='https://github.com/KawaseDev/kabe'
+license=('MIT')
+depends=(
+  'ffmpeg'
+  'freetype2'
+  'gcc-libs'
+  'glibc'
+  'libva'
+  'mesa'
+  'wayland'
+)
+makedepends=(
+  'cargo'
+  'clang'
+  'pkgconf'
+)
+optdepends=(
+  'libpulse: audio spectrum visualization (or pipewire-pulse)'
+)
+options=('!lto')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('8ca6d7a875014c3c8e46e4511afe3fe6dd10d22a2cac490c6ab41b41874d9c7d')
+
+prepare() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release -p wpe-cli
+}
+
+package() {
+  cd "${pkgname}-${pkgver}"
+  install -Dm755 "target/release/${pkgname}" "${pkgdir}/usr/bin/${pkgname}"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

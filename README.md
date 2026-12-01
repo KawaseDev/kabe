@@ -89,6 +89,20 @@ sudo dnf install rust cargo clang ffmpeg-free-devel libva-devel mesa-libEGL-deve
 sudo apt install cargo clang libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libva-dev libegl-dev libwayland-dev libfreetype-dev
 ```
 
+### Arch Linux / Artix (`PKGBUILD`)
+
+```bash
+git clone https://github.com/KawaseDev/kabe.git
+cd kabe/packaging/arch
+makepkg -si
+```
+
+### Cargo
+
+```bash
+cargo install --git https://github.com/KawaseDev/kabe.git wpe-cli
+```
+
 ### Build from Source
 
 ```bash

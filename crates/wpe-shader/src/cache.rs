@@ -45,22 +45,22 @@ pub fn compute_cache_key(
     *hasher.finalize().as_bytes()
 }
 
-/// Persistent disk cache for transpiled shaders in `~/.cache/wpe-rs/shaders/`.
+/// Persistent disk cache for transpiled shaders in `~/.cache/kabe/shaders/`.
 #[derive(Debug, Clone)]
 pub struct ShaderDiskCache {
     dir: PathBuf,
 }
 
 impl ShaderDiskCache {
-    /// Default cache directory (`$XDG_CACHE_HOME/wpe-rs/shaders` or `~/.cache/wpe-rs/shaders`).
+    /// Default cache directory (`$XDG_CACHE_HOME/kabe/shaders` or `~/.cache/kabe/shaders`).
     pub fn default_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("wpe-rs").join("shaders");
+                return PathBuf::from(xdg).join("kabe").join("shaders");
             }
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        PathBuf::from(home).join(".cache").join("wpe-rs").join("shaders")
+        PathBuf::from(home).join(".cache").join("kabe").join("shaders")
     }
 
     pub fn open_default() -> Self {

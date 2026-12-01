@@ -10,11 +10,15 @@ use wpe_core::{default_assets_dir, default_workshop_dir, AssetResolver};
 use wpe_shader::{transpile, transpile_cached, ShaderDiskCache, ShaderInput};
 
 fn find_glslang_validator() -> Option<PathBuf> {
-    for p in [
-        "/usr/bin/glslangValidator",
-        "/usr/local/bin/glslangValidator",
-        "/home/kawase/.local/share/lwpe-patched/glslangValidator",
-    ] {
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join("glslangValidator");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for p in ["/usr/bin/glslangValidator", "/usr/local/bin/glslangValidator"] {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);

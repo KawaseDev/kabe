@@ -130,7 +130,7 @@ impl Default for CliArgs {
 }
 
 impl CliArgs {
-    /// Drop-in compatible parser with linux-wallpaperengine CLI flags plus wpe-rs perf/test flags.
+    /// Drop-in compatible parser with linux-wallpaperengine CLI flags plus kabe perf/test flags.
     pub fn parse_from_env() -> anyhow::Result<Self> {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         Self::parse_slice(&raw)
@@ -156,7 +156,7 @@ impl CliArgs {
             match a {
                 "--help" | "-h" => {
                     println!(
-                        "wpe-rs: High-performance Rust Wallpaper Engine for Linux/Wayland\n\
+                        "kabe: Wayland-native Wallpaper Engine renderer in Rust\n\
                          Compatible with linux-wallpaperengine CLI flags:\n\
                          --screen-root <OUTPUT> --bg <ID|PATH> [--scaling fill|fit|stretch|default] [--clamp clamp|border|repeat]\n\
                          --fps <N> --silent --volume <0-100> --noautomute --disable-particles --disable-mouse --disable-parallax\n\

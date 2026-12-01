@@ -59,8 +59,8 @@ fn test_headless_render_key_workshop_scenes() {
         return;
     }
 
-    let out_dir = PathBuf::from("/tmp/wpe-rs-test");
-    std::fs::create_dir_all(&out_dir).expect("create /tmp/wpe-rs-test");
+    let out_dir = PathBuf::from("/tmp/kabe-test");
+    std::fs::create_dir_all(&out_dir).expect("create /tmp/kabe-test");
 
     let egl = EglContext::new_headless().expect("create headless EGL context");
     egl.make_current(None).expect("make headless EGL context current");
@@ -370,8 +370,8 @@ fn test_dmabuf_video_scenes_benchmark_and_color_accuracy() {
         return;
     }
 
-    let out_dir = PathBuf::from("/tmp/wpe-rs-test");
-    std::fs::create_dir_all(&out_dir).expect("create /tmp/wpe-rs-test");
+    let out_dir = PathBuf::from("/tmp/kabe-test");
+    std::fs::create_dir_all(&out_dir).expect("create /tmp/kabe-test");
 
     let egl = EglContext::new_headless().expect("create headless EGL context");
     egl.make_current(None).expect("make headless EGL context current");
@@ -566,8 +566,8 @@ fn test_purple_winter_night_clock_unclipped_and_localtime() {
         return;
     }
 
-    let out_dir = PathBuf::from("/tmp/wpe-rs-test");
-    std::fs::create_dir_all(&out_dir).expect("create /tmp/wpe-rs-test");
+    let out_dir = PathBuf::from("/tmp/kabe-test");
+    std::fs::create_dir_all(&out_dir).expect("create /tmp/kabe-test");
 
     let egl = EglContext::new_headless().expect("create headless EGL context");
     egl.make_current(None).expect("make headless EGL context current");

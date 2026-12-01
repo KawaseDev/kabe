@@ -16,6 +16,8 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/KawaseDev/kabe"
+description = "Wayland-native Wallpaper Engine renderer in Rust"
 
 [workspace.dependencies]
 anyhow = "1.0"

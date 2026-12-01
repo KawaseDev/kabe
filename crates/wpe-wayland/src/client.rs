@@ -477,7 +477,7 @@ impl WaylandState {
             &wl_surface,
             Some(&wl_output),
             layer,
-            "wpe-rs".to_string(),
+            "kabe".to_string(),
             qh,
             output_idx,
         );

@@ -183,7 +183,7 @@ fn audio_worker(shared: Arc<RwLock<AudioSpectrum>>, running: Arc<AtomicBool>) {
         (*n, *r, *f)
     };
 
-    let app_name = CString::new("wpe-rs").unwrap();
+    let app_name = CString::new("kabe").unwrap();
     let stream_name = CString::new("wallpaper-spectrum").unwrap();
     let monitor_dev = CString::new("@DEFAULT_MONITOR@").unwrap();
 

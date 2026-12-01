@@ -1,10 +1,10 @@
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result, anyhow, bail};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
@@ -50,6 +50,30 @@ use crate::dmabuf::{
 };
 
 const MAX_INFLIGHT_DMABUF_PER_SURFACE: usize = 8;
+
+/// Short backoff before reattaching to the *same* `wl_output` global that just emitted
+/// `zwlr_layer_surface_v1::Event::Closed`. Gives `wl_registry::GlobalRemove` a moment to
+/// arrive if the output is being torn down, and prevents tight loops if the compositor keeps
+/// rejecting surfaces on that global. A *new* `wl_output` global always attaches immediately.
+pub(crate) const REATTACH_SAME_GLOBAL_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Pure helper deciding whether a detached surface slot may attach to `candidate_global` now.
+pub(crate) fn should_reattach_now(
+    last_closed: Option<(u32, Instant)>,
+    candidate_global: u32,
+    now: Instant,
+) -> bool {
+    match last_closed {
+        None => true,
+        Some((closed_global, closed_at)) => {
+            if candidate_global != closed_global {
+                true
+            } else {
+                now.saturating_duration_since(closed_at) >= REATTACH_SAME_GLOBAL_BACKOFF
+            }
+        }
+    }
+}
 
 /// Linux evdev button codes delivered in [`WaylandPointerEvent::Button`].
 pub const BTN_LEFT: u32 = 0x110;
@@ -123,8 +147,14 @@ pub struct OutputSurfaceInfo {
     pub frame_ready: bool,
     /// Output DPMS power state from `zwlr_output_power_manager_v1` (defaults to `true`).
     pub dpms_on: bool,
-    /// True if the compositor closed this layer surface.
+    /// True if the compositor closed this layer surface (detached outputs auto-reattach on hotplug).
     pub closed: bool,
+    /// True when `wl_surface` + `zwlr_layer_surface_v1` are currently live and attached.
+    /// False while waiting for `wl_output` to appear or after `Closed` before reattach.
+    pub attached: bool,
+    /// Monotonically incremented every time this output's `wl_surface` / `WlEglSurface`
+    /// is (re)created after a hotplug/reattach so callers know to recreate their `egl::Surface`.
+    pub generation: u64,
 }
 
 /// Discovered output information from a read-only Wayland global scan.
@@ -208,7 +238,8 @@ impl BoundOutput {
 }
 
 struct OutputSurface {
-    output_global_name: u32,
+    output_global_name: Option<u32>,
+    last_closed_global: Option<(u32, Instant)>,
     name: String,
     mode: SurfaceMode,
     scaling: ScalingMode,
@@ -216,8 +247,8 @@ struct OutputSurface {
     // `WlEglSurface` BEFORE `wl_surface` is destroyed (wayland-egl safety requirement).
     egl_surface: Option<WlEglSurface>,
     viewport: Option<WpViewport>,
-    layer_surface: ZwlrLayerSurfaceV1,
-    wl_surface: WlSurface,
+    layer_surface: Option<ZwlrLayerSurfaceV1>,
+    wl_surface: Option<WlSurface>,
     shm_ring: ShmBufferRing,
     inflight_dmabufs: Vec<WlBuffer>,
     frame_callback: Option<WlCallback>,
@@ -226,15 +257,61 @@ struct OutputSurface {
     x: i32,
     y: i32,
     scale: i32,
+    attached: bool,
     configured: bool,
     frame_ready: bool,
     closed: bool,
+    generation: u64,
 }
 
-impl Drop for OutputSurface {
-    fn drop(&mut self) {
-        // Explicit deterministic teardown order:
-        // 1. EGL window wrapper before wl_surface
+impl OutputSurface {
+    fn new_detached(name: String, mode: SurfaceMode, scaling: ScalingMode) -> Self {
+        Self {
+            output_global_name: None,
+            last_closed_global: None,
+            name,
+            mode,
+            scaling,
+            egl_surface: None,
+            viewport: None,
+            layer_surface: None,
+            wl_surface: None,
+            shm_ring: ShmBufferRing::default(),
+            inflight_dmabufs: Vec::new(),
+            frame_callback: None,
+            width: 0,
+            height: 0,
+            x: 0,
+            y: 0,
+            scale: 1,
+            attached: false,
+            configured: false,
+            frame_ready: false,
+            closed: false,
+            generation: 0,
+        }
+    }
+
+    /// Cleanly tear down live Wayland objects in strict dependency order:
+    /// 1. `WlEglSurface` (must be destroyed BEFORE `wl_surface`)
+    /// 2. Pending `wl_buffer` DMABUFs and `frame_callback`
+    /// 3. `wp_viewport`
+    /// 4. `zwlr_layer_surface_v1`
+    /// 5. `wl_surface`
+    fn detach(&mut self, closed_by_compositor: bool) {
+        if closed_by_compositor {
+            if let Some(gname) = self.output_global_name {
+                self.last_closed_global = Some((gname, Instant::now()));
+            }
+            self.closed = true;
+        }
+        self.output_global_name = None;
+        self.attached = false;
+        self.configured = false;
+        self.frame_ready = false;
+        self.frame_callback = None;
+
+        // 1. EGL window wrapper FIRST before wl_surface
         self.egl_surface = None;
         // 2. Pending DMABUF buffers
         for buf in self.inflight_dmabufs.drain(..) {
@@ -244,8 +321,18 @@ impl Drop for OutputSurface {
         if let Some(vp) = self.viewport.take() {
             vp.destroy();
         }
-        self.layer_surface.destroy();
-        self.wl_surface.destroy();
+        if let Some(ls) = self.layer_surface.take() {
+            ls.destroy();
+        }
+        if let Some(surf) = self.wl_surface.take() {
+            surf.destroy();
+        }
+    }
+}
+
+impl Drop for OutputSurface {
+    fn drop(&mut self) {
+        self.detach(false);
     }
 }
 
@@ -255,6 +342,7 @@ struct WaylandState {
     shm: Option<WlShm>,
     layer_shell: Option<ZwlrLayerShellV1>,
     layer_shell_version: u32,
+    layer: zwlr_layer_shell_v1::Layer,
     dmabuf: Option<ZwpLinuxDmabufV1>,
     dmabuf_version: u32,
     dmabuf_formats: AHashSet<(u32, u64)>,
@@ -282,6 +370,7 @@ impl WaylandState {
             shm: None,
             layer_shell: None,
             layer_shell_version: 0,
+            layer: zwlr_layer_shell_v1::Layer::Background,
             dmabuf: None,
             dmabuf_version: 0,
             dmabuf_formats: AHashSet::new(),
@@ -304,9 +393,164 @@ impl WaylandState {
 
     fn find_surface_index(&self, surface: &WlSurface) -> Option<usize> {
         let target_id = surface.id();
-        self.surfaces
+        self.surfaces.iter().position(|s| {
+            s.wl_surface
+                .as_ref()
+                .is_some_and(|ws| ws.id() == target_id)
+        })
+    }
+
+    fn find_live_output_for_name(&self, name: &str) -> Option<u32> {
+        if name.is_empty() {
+            return None;
+        }
+        self.bound_output_order
             .iter()
-            .position(|s| s.wl_surface.id() == target_id)
+            .copied()
+            .find(|id| self.bound_outputs.get(id).is_some_and(|o| o.name == name))
+    }
+
+    fn clear_hover_for_output(&mut self, output_idx: usize) {
+        if self
+            .hovered_pointer
+            .is_some_and(|(idx, _, _)| idx == output_idx)
+        {
+            self.hovered_pointer = None;
+            self.pointer_events
+                .push(WaylandPointerEvent::Leave { output_idx });
+        }
+    }
+
+    /// Create live `wl_surface`, `wp_viewport`, `zwlr_layer_surface_v1`, and `WlEglSurface`
+    /// (when `SurfaceMode::EglScene`) for detached slot `output_idx` targeting `gname`.
+    fn attach_surface_to_output(
+        &mut self,
+        output_idx: usize,
+        gname: u32,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let (Some(compositor), Some(layer_shell)) =
+            (self.compositor.clone(), self.layer_shell.clone())
+        else {
+            return false;
+        };
+        let Some(out) = self.bound_outputs.get(&gname) else {
+            return false;
+        };
+        let Some(mode) = self.surfaces.get(output_idx).map(|s| s.mode) else {
+            return false;
+        };
+
+        let wl_output = out.wl_output.clone();
+        let (init_w, init_h) = out.effective_size();
+        let x = out.x;
+        let y = out.y;
+        let scale = out.scale.max(1);
+        let out_name = out.name.clone();
+        let layer = self.layer;
+        let compositor_version = self.compositor_version;
+
+        let wl_surface = compositor.create_surface(qh, output_idx);
+
+        // Keep an empty input region ONLY for Top / Overlay layers (e.g. test overlays) so
+        // they never block clicks on desktop windows. On Background (and Bottom) layers,
+        // normal windows sit above and ALWAYS intercept clicks first; leaving the default
+        // full-surface input region lets bare-desktop hovers, clicks, and drags arrive
+        // natively via `wl_pointer`!
+        if matches!(
+            layer,
+            zwlr_layer_shell_v1::Layer::Top | zwlr_layer_shell_v1::Layer::Overlay
+        ) {
+            let empty_region = compositor.create_region(qh, ());
+            wl_surface.set_input_region(Some(&empty_region));
+            empty_region.destroy();
+        }
+
+        // For EglScene surfaces, apply buffer scale so EGL renders at native HiDPI pixels.
+        // For DirectVideo surfaces, keep buffer_scale = 1 so wp_viewport source coordinates
+        // match DMABUF buffer pixels 1:1 while destination scales in hardware to physical output.
+        if mode == SurfaceMode::EglScene && scale > 1 && compositor_version >= 3 {
+            wl_surface.set_buffer_scale(scale);
+        }
+
+        let layer_surface = layer_shell.get_layer_surface(
+            &wl_surface,
+            Some(&wl_output),
+            layer,
+            "wpe-rs".to_string(),
+            qh,
+            output_idx,
+        );
+
+        layer_surface.set_anchor(
+            zwlr_layer_surface_v1::Anchor::Top
+                | zwlr_layer_surface_v1::Anchor::Bottom
+                | zwlr_layer_surface_v1::Anchor::Left
+                | zwlr_layer_surface_v1::Anchor::Right,
+        );
+        layer_surface.set_exclusive_zone(-1);
+        layer_surface.set_size(0, 0);
+        layer_surface.set_keyboard_interactivity(
+            zwlr_layer_surface_v1::KeyboardInteractivity::None,
+        );
+
+        let viewport = if mode == SurfaceMode::DirectVideo {
+            self.viewporter
+                .as_ref()
+                .map(|vp| vp.get_viewport(&wl_surface, qh, ()))
+        } else {
+            None
+        };
+
+        // Initial empty commit triggers compositor `configure`.
+        wl_surface.commit();
+
+        let egl_surface = if mode == SurfaceMode::EglScene {
+            let phys_w = init_w.saturating_mul(scale as u32).max(1) as i32;
+            let phys_h = init_h.saturating_mul(scale as u32).max(1) as i32;
+            match WlEglSurface::new(wl_surface.id(), phys_w, phys_h) {
+                Ok(egl) => Some(egl),
+                Err(err) => {
+                    warn!(
+                        output = %out_name,
+                        error = ?err,
+                        "failed to create WlEglSurface on attach; will retry on configure"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(surf) = self.surfaces.get_mut(output_idx) {
+            if surf.attached {
+                surf.detach(false);
+            }
+            surf.output_global_name = Some(gname);
+            surf.last_closed_global = None;
+            if !out_name.is_empty() {
+                surf.name = out_name;
+            }
+            surf.egl_surface = egl_surface;
+            surf.viewport = viewport;
+            surf.layer_surface = Some(layer_surface);
+            surf.wl_surface = Some(wl_surface);
+            surf.frame_callback = None;
+            surf.width = init_w;
+            surf.height = init_h;
+            surf.x = x;
+            surf.y = y;
+            surf.scale = scale;
+            surf.attached = true;
+            surf.configured = false;
+            surf.frame_ready = true;
+            surf.closed = false;
+            surf.generation = surf.generation.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     fn bind_output_extensions(&mut self, qh: &QueueHandle<Self>) {
@@ -330,9 +574,9 @@ impl WaylandState {
         self.surfaces
             .iter()
             .map(|s| {
-                let dpms_on = self
-                    .bound_outputs
-                    .get(&s.output_global_name)
+                let dpms_on = s
+                    .output_global_name
+                    .and_then(|g| self.bound_outputs.get(&g))
                     .map(|o| o.dpms_on)
                     .unwrap_or(true);
                 let scale = s.scale.max(1);
@@ -347,11 +591,17 @@ impl WaylandState {
                     scale,
                     mode: s.mode,
                     scaling: s.scaling,
-                    egl_window_ptr: s.egl_surface.as_ref().map(|e| e.ptr() as *mut libc::c_void),
+                    egl_window_ptr: if s.attached {
+                        s.egl_surface.as_ref().map(|e| e.ptr() as *mut libc::c_void)
+                    } else {
+                        None
+                    },
                     configured: s.configured,
                     frame_ready: s.frame_ready,
                     dpms_on,
                     closed: s.closed,
+                    attached: s.attached,
+                    generation: s.generation,
                 }
             })
             .collect()
@@ -520,14 +770,12 @@ impl WaylandApp {
             .roundtrip(&mut state)
             .context("Wayland initial registry roundtrip")?;
 
-        let compositor = state
-            .compositor
-            .clone()
-            .ok_or_else(|| anyhow!("compositor did not advertise wl_compositor"))?;
-        let layer_shell = state
-            .layer_shell
-            .clone()
-            .ok_or_else(|| anyhow!("compositor did not advertise zwlr_layer_shell_v1"))?;
+        if state.compositor.is_none() {
+            bail!("compositor did not advertise wl_compositor");
+        }
+        if state.layer_shell.is_none() {
+            bail!("compositor did not advertise zwlr_layer_shell_v1");
+        }
 
         state.bind_output_extensions(&qh);
         event_queue
@@ -543,35 +791,70 @@ impl WaylandApp {
             bail!("libwayland-egl.so is not available on this system");
         }
 
-        let layer = parse_layer(layer_name);
+        state.layer = parse_layer(layer_name);
 
-        // Expand requests against discovered outputs.
-        let mut matched: Vec<(u32, ScalingMode, SurfaceMode)> = Vec::new();
+        // Expand requests against discovered outputs. For explicitly named outputs that aren't
+        // present YET (e.g. early login / HDMI monitor still waking up), create a detached slot
+        // (`attached = false`) so `try_reattach_detached()` auto-attaches as soon as the
+        // compositor announces that `wl_output`!
         let mut seen_globals: AHashSet<u32> = AHashSet::new();
+        let mut seen_names: AHashSet<String> = AHashSet::new();
 
         for req in requested_monitors {
             let is_wildcard = req.output_name.is_empty()
                 || req.output_name == "*"
                 || req.output_name.eq_ignore_ascii_case("all");
 
-            let mut found_any = false;
-            for &gname in &state.bound_output_order {
-                let Some(out) = state.bound_outputs.get(&gname) else {
-                    continue;
-                };
-                if is_wildcard || out.name == req.output_name {
+            if is_wildcard {
+                let order = state.bound_output_order.clone();
+                let mut found_any = false;
+                for gname in order {
+                    let Some(out_name) = state.bound_outputs.get(&gname).map(|o| o.name.clone())
+                    else {
+                        continue;
+                    };
                     found_any = true;
                     if seen_globals.insert(gname) {
-                        matched.push((gname, req.scaling, req.mode));
+                        if !out_name.is_empty() {
+                            seen_names.insert(out_name.clone());
+                        }
+                        let output_idx = state.surfaces.len();
+                        state.surfaces.push(OutputSurface::new_detached(
+                            out_name,
+                            req.mode,
+                            req.scaling,
+                        ));
+                        state.attach_surface_to_output(output_idx, gname, &qh);
                     }
                 }
-            }
-            if !found_any {
-                warn!(output = %req.output_name, "requested Wayland output not found");
+                if !found_any {
+                    warn!(output = %req.output_name, "no Wayland outputs currently advertised for wildcard request");
+                }
+            } else {
+                if !seen_names.insert(req.output_name.clone()) {
+                    continue;
+                }
+                let output_idx = state.surfaces.len();
+                state.surfaces.push(OutputSurface::new_detached(
+                    req.output_name.clone(),
+                    req.mode,
+                    req.scaling,
+                ));
+
+                if let Some(gname) = state.find_live_output_for_name(&req.output_name) {
+                    if seen_globals.insert(gname) {
+                        state.attach_surface_to_output(output_idx, gname, &qh);
+                    }
+                } else {
+                    warn!(
+                        output = %req.output_name,
+                        "requested Wayland output not yet present; created detached slot and waiting for hotplug"
+                    );
+                }
             }
         }
 
-        if matched.is_empty() && !requested_monitors.is_empty() {
+        if state.surfaces.is_empty() && !requested_monitors.is_empty() {
             let available: Vec<String> = state
                 .bound_output_order
                 .iter()
@@ -583,101 +866,16 @@ impl WaylandApp {
             );
         }
 
-        for (gname, scaling, mode) in matched {
-            let Some(out) = state.bound_outputs.get(&gname) else {
-                continue;
-            };
-            let output_idx = state.surfaces.len();
-            let (init_w, init_h) = out.effective_size();
-            let scale = out.scale.max(1);
-
-            let wl_surface = compositor.create_surface(&qh, output_idx);
-
-            // Keep an empty input region ONLY for Top / Overlay layers (e.g. test overlays) so
-            // they never block clicks on desktop windows. On Background (and Bottom) layers,
-            // normal windows sit above and ALWAYS intercept clicks first; leaving the default
-            // full-surface input region lets bare-desktop hovers, clicks, and drags arrive
-            // natively via `wl_pointer`!
-            if matches!(
-                layer,
-                zwlr_layer_shell_v1::Layer::Top | zwlr_layer_shell_v1::Layer::Overlay
-            ) {
-                let empty_region = compositor.create_region(&qh, ());
-                wl_surface.set_input_region(Some(&empty_region));
-                empty_region.destroy();
-            }
-
-            // For EglScene surfaces, apply buffer scale so EGL renders at native HiDPI pixels.
-            // For DirectVideo surfaces, keep buffer_scale = 1 so wp_viewport source coordinates
-            // match DMABUF buffer pixels 1:1 while destination scales in hardware to physical output.
-            if mode == SurfaceMode::EglScene && scale > 1 && state.compositor_version >= 3 {
-                wl_surface.set_buffer_scale(scale);
-            }
-
-            let layer_surface = layer_shell.get_layer_surface(
-                &wl_surface,
-                Some(&out.wl_output),
-                layer,
-                "wpe-rs".to_string(),
-                &qh,
-                output_idx,
-            );
-
-            layer_surface.set_anchor(
-                zwlr_layer_surface_v1::Anchor::Top
-                    | zwlr_layer_surface_v1::Anchor::Bottom
-                    | zwlr_layer_surface_v1::Anchor::Left
-                    | zwlr_layer_surface_v1::Anchor::Right,
-            );
-            layer_surface.set_exclusive_zone(-1);
-            layer_surface.set_size(0, 0);
-            layer_surface.set_keyboard_interactivity(
-                zwlr_layer_surface_v1::KeyboardInteractivity::None,
-            );
-
-            let viewport = if mode == SurfaceMode::DirectVideo {
-                state
-                    .viewporter
-                    .as_ref()
-                    .map(|vp| vp.get_viewport(&wl_surface, &qh, ()))
-            } else {
-                None
-            };
-
-            // Initial empty commit triggers compositor `configure`.
-            wl_surface.commit();
-
-            state.surfaces.push(OutputSurface {
-                output_global_name: gname,
-                name: out.name.clone(),
-                mode,
-                scaling,
-                egl_surface: None,
-                viewport,
-                layer_surface,
-                wl_surface,
-                shm_ring: ShmBufferRing::default(),
-                inflight_dmabufs: Vec::new(),
-                frame_callback: None,
-                width: init_w,
-                height: init_h,
-                x: out.x,
-                y: out.y,
-                scale,
-                configured: false,
-                frame_ready: true,
-                closed: false,
-            });
-        }
-
         // Wait for initial configure events so EGL surfaces and dimensions are ready immediately.
         event_queue
             .roundtrip(&mut state)
             .context("Wayland layer-surface initial configure roundtrip")?;
 
         let outputs_cache = state.build_output_infos();
+        let attached_count = outputs_cache.iter().filter(|o| o.attached).count();
         debug!(
             surfaces = outputs_cache.len(),
+            attached = attached_count,
             dmabuf = state.dmabuf.is_some(),
             viewporter = state.viewporter.is_some(),
             "WaylandApp connected"
@@ -735,9 +933,72 @@ impl WaylandApp {
         false
     }
 
-    /// Returns `true` if any layer surface was closed by the compositor.
+    /// Always returns `false`: closed layer surfaces are automatically detached and
+    /// reattached on hotplug rather than terminating the wallpaper engine.
     pub fn any_closed(&self) -> bool {
-        self.state.surfaces.iter().any(|s| s.closed)
+        false
+    }
+
+    /// Returns `true` if every tracked output slot is currently detached.
+    pub fn all_detached(&self) -> bool {
+        self.state.surfaces.iter().all(|s| !s.attached)
+    }
+
+    /// Returns `true` if at least one tracked output slot is currently detached and waiting for reattach.
+    pub fn has_detached(&self) -> bool {
+        self.state.surfaces.iter().any(|s| !s.attached)
+    }
+
+    /// Attempt to attach or reattach any detached output slot whose monitor name now matches
+    /// a live `wl_output` global in the Wayland registry.
+    ///
+    /// Reattaches immediately if a new `wl_output` global appeared (or the output was never
+    /// closed), or after a short 250ms backoff if `Closed` arrived for the *same* `wl_output`
+    /// global. Returns the number of outputs attached during this call.
+    pub fn try_reattach_detached(&mut self) -> usize {
+        let now = Instant::now();
+        let qh = self.event_queue.handle();
+        let mut reattached = 0usize;
+
+        let num_surfaces = self.state.surfaces.len();
+        for output_idx in 0..num_surfaces {
+            if self.state.surfaces[output_idx].attached {
+                continue;
+            }
+            let name = self.state.surfaces[output_idx].name.clone();
+            let last_closed = self.state.surfaces[output_idx].last_closed_global;
+            let Some(gname) = self.state.find_live_output_for_name(&name) else {
+                continue;
+            };
+            if self
+                .state
+                .surfaces
+                .iter()
+                .any(|s| s.attached && s.output_global_name == Some(gname))
+            {
+                continue;
+            }
+            if !should_reattach_now(last_closed, gname, now) {
+                continue;
+            }
+
+            if self.state.attach_surface_to_output(output_idx, gname, &qh) {
+                let gen_num = self.state.surfaces[output_idx].generation;
+                info!(
+                    output = %name,
+                    global_name = gname,
+                    generation = gen_num,
+                    "reattached layer surface to Wayland output"
+                );
+                reattached += 1;
+            }
+        }
+
+        if reattached > 0 {
+            let _ = self.flush_nonblocking();
+            self.sync_outputs_cache();
+        }
+        reattached
     }
 
     /// Returns `true` if at least one bound `wl_seat` currently has an active `wl_pointer`.
@@ -843,6 +1104,15 @@ impl WaylandApp {
             );
         }
 
+        let out_check = self
+            .state
+            .surfaces
+            .get(output_idx)
+            .ok_or_else(|| anyhow!("invalid output_idx {output_idx}"))?;
+        if !out_check.attached || out_check.wl_surface.is_none() {
+            bail!("output `{}` layer surface is detached", out_check.name);
+        }
+
         let qh = self.event_queue.handle();
         let buffer = create_dmabuf_wl_buffer(&dmabuf, frame, &qh, output_idx)?;
 
@@ -853,10 +1123,10 @@ impl WaylandApp {
             .get_mut(output_idx)
             .ok_or_else(|| anyhow!("invalid output_idx {output_idx}"))?;
 
-        if out.closed {
+        let Some(wl_surface) = out.wl_surface.as_ref().filter(|_| out.attached) else {
             buffer.destroy();
-            bail!("output `{}` layer surface was closed", out.name);
-        }
+            bail!("output `{}` layer surface is detached", out.name);
+        };
 
         out.scaling = scaling;
         let tf = compute_viewport_transform(frame.width, frame.height, out.width, out.height, scaling);
@@ -864,20 +1134,24 @@ impl WaylandApp {
             apply_viewport(vp, tf);
         }
 
-        out.wl_surface.attach(Some(&buffer), 0, 0);
+        wl_surface.attach(Some(&buffer), 0, 0);
         if compositor_version >= 4 {
-            out.wl_surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            wl_surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         } else {
-            out.wl_surface
-                .damage(0, 0, out.width.min(i32::MAX as u32) as i32, out.height.min(i32::MAX as u32) as i32);
+            wl_surface.damage(
+                0,
+                0,
+                out.width.min(i32::MAX as u32) as i32,
+                out.height.min(i32::MAX as u32) as i32,
+            );
         }
 
         // Request next compositor frame callback so we never queue ahead of vblank.
-        let cb = out.wl_surface.frame(&qh, output_idx);
+        let cb = wl_surface.frame(&qh, output_idx);
+        wl_surface.commit();
+
         out.frame_callback = Some(cb);
         out.frame_ready = false;
-
-        out.wl_surface.commit();
 
         // Track in-flight DMABUF until `wl_buffer.release` destroys it cleanly.
         out.inflight_dmabufs.push(buffer);
@@ -916,13 +1190,17 @@ impl WaylandApp {
             .get_mut(output_idx)
             .ok_or_else(|| anyhow!("invalid output_idx {output_idx}"))?;
 
-        if out.closed {
-            bail!("output `{}` layer surface was closed", out.name);
+        if !out.attached || out.wl_surface.is_none() {
+            bail!("output `{}` layer surface is detached", out.name);
         }
 
         let buffer = out
             .shm_ring
             .upload_rgba(&shm, &qh, output_idx, width, height, rgba)?;
+
+        let Some(wl_surface) = out.wl_surface.as_ref().filter(|_| out.attached) else {
+            bail!("output `{}` layer surface is detached", out.name);
+        };
 
         out.scaling = scaling;
         let tf = compute_viewport_transform(width, height, out.width, out.height, scaling);
@@ -930,19 +1208,23 @@ impl WaylandApp {
             apply_viewport(vp, tf);
         }
 
-        out.wl_surface.attach(Some(&buffer), 0, 0);
+        wl_surface.attach(Some(&buffer), 0, 0);
         if compositor_version >= 4 {
-            out.wl_surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            wl_surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         } else {
-            out.wl_surface
-                .damage(0, 0, out.width.min(i32::MAX as u32) as i32, out.height.min(i32::MAX as u32) as i32);
+            wl_surface.damage(
+                0,
+                0,
+                out.width.min(i32::MAX as u32) as i32,
+                out.height.min(i32::MAX as u32) as i32,
+            );
         }
 
-        let cb = out.wl_surface.frame(&qh, output_idx);
+        let cb = wl_surface.frame(&qh, output_idx);
+        wl_surface.commit();
+
         out.frame_callback = Some(cb);
         out.frame_ready = false;
-
-        out.wl_surface.commit();
 
         self.conn.flush().context("flush Wayland SHM commit")?;
         self.sync_outputs_cache();
@@ -954,11 +1236,15 @@ impl WaylandApp {
     pub fn request_frame_callback(&mut self, output_idx: usize) {
         let qh = self.event_queue.handle();
         if let Some(out) = self.state.surfaces.get_mut(output_idx) {
-            let cb = out.wl_surface.frame(&qh, output_idx);
-            out.frame_callback = Some(cb);
-            out.frame_ready = false;
-            if let Some(info) = self.outputs_cache.get_mut(output_idx) {
-                info.frame_ready = false;
+            if out.attached {
+                if let Some(ref wl_surface) = out.wl_surface {
+                    let cb = wl_surface.frame(&qh, output_idx);
+                    out.frame_callback = Some(cb);
+                    out.frame_ready = false;
+                    if let Some(info) = self.outputs_cache.get_mut(output_idx) {
+                        info.frame_ready = false;
+                    }
+                }
             }
         }
     }
@@ -966,13 +1252,18 @@ impl WaylandApp {
     /// Manually commit `wl_surface` for `output_idx` and flush outgoing requests.
     pub fn commit_surface(&mut self, output_idx: usize) -> Result<()> {
         if let Some(out) = self.state.surfaces.get(output_idx) {
-            out.wl_surface.commit();
-            self.conn.flush().context("flush Wayland surface commit")?;
+            if out.attached {
+                if let Some(ref wl_surface) = out.wl_surface {
+                    wl_surface.commit();
+                    self.conn.flush().context("flush Wayland surface commit")?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Non-blocking flush + read + dispatch of all pending Wayland events.
+    /// Non-blocking flush + read + dispatch of all pending Wayland events, followed by
+    /// attempting to reattach any detached output slots whose `wl_output` is live.
     pub fn dispatch_pending(&mut self) -> Result<()> {
         self.flush_nonblocking()?;
 
@@ -1001,6 +1292,8 @@ impl WaylandApp {
                 .context("dispatch newly read Wayland events")?;
         }
 
+        self.try_reattach_detached();
+        self.flush_nonblocking()?;
         self.sync_outputs_cache();
         Ok(())
     }
@@ -1181,6 +1474,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         },
                     );
                     state.bound_output_order.push(name);
+                    debug!(global_name = name, "discovered wl_output global");
                 }
                 "zwlr_layer_shell_v1" => {
                     let v = version.min(4);
@@ -1206,6 +1500,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         qh,
                         (),
                     ));
+                    state.bind_output_extensions(qh);
                 }
                 "zwlr_output_power_manager_v1" => {
                     state.output_power_mgr =
@@ -1215,6 +1510,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                             qh,
                             (),
                         ));
+                    state.bind_output_extensions(qh);
                 }
                 _ => {}
             },
@@ -1230,6 +1526,23 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         removed.wl_output.release();
                     }
                     state.bound_output_order.retain(|&id| id != name);
+                    debug!(global_name = name, output = %removed.name, "wl_output global removed");
+
+                    let mut detached_indices = Vec::new();
+                    for (idx, surf) in state.surfaces.iter_mut().enumerate() {
+                        if surf.attached && surf.output_global_name == Some(name) {
+                            warn!(
+                                output = %surf.name,
+                                global_name = name,
+                                "wl_output global removed by compositor; detaching output and waiting for reattach"
+                            );
+                            surf.detach(false);
+                            detached_indices.push(idx);
+                        }
+                    }
+                    for idx in detached_indices {
+                        state.clear_hover_for_output(idx);
+                    }
                 }
                 if state.seats.remove(&name).is_some()
                     && state.seats.values().all(|s| s.pointer.is_none())
@@ -1430,14 +1743,15 @@ impl Dispatch<WlCallback, usize> for WaylandState {
     ) {
         if let wl_callback::Event::Done { .. } = event {
             if let Some(out) = state.surfaces.get_mut(output_idx) {
-                if out
-                    .frame_callback
-                    .as_ref()
-                    .is_some_and(|cb| cb.id() == proxy.id())
+                if out.attached
+                    && out
+                        .frame_callback
+                        .as_ref()
+                        .is_some_and(|cb| cb.id() == proxy.id())
                 {
                     out.frame_callback = None;
+                    out.frame_ready = true;
                 }
-                out.frame_ready = true;
             }
         }
     }
@@ -1510,12 +1824,15 @@ impl Dispatch<WlOutput, u32> for WaylandState {
             wl_output::Event::Scale { factor } => {
                 let s = factor.max(1);
                 out.scale = s;
-                // Update any existing surface bound to this output.
+                // Update any existing attached surface bound to this output.
                 for surf in &mut state.surfaces {
-                    if surf.output_global_name == global_name && surf.scale != s {
+                    if surf.attached && surf.output_global_name == Some(global_name) && surf.scale != s
+                    {
                         surf.scale = s;
                         if surf.mode == SurfaceMode::EglScene && state.compositor_version >= 3 {
-                            surf.wl_surface.set_buffer_scale(s);
+                            if let Some(ref wl_surf) = surf.wl_surface {
+                                wl_surf.set_buffer_scale(s);
+                            }
                             if let Some(ref egl) = surf.egl_surface {
                                 let pw = surf.width.saturating_mul(s as u32).max(1) as i32;
                                 let ph = surf.height.saturating_mul(s as u32).max(1) as i32;
@@ -1575,7 +1892,7 @@ impl Dispatch<ZxdgOutputV1, u32> for WaylandState {
                 out.x = x;
                 out.y = y;
                 for surf in &mut state.surfaces {
-                    if surf.output_global_name == global_name {
+                    if surf.attached && surf.output_global_name == Some(global_name) {
                         surf.x = x;
                         surf.y = y;
                     }
@@ -1617,6 +1934,17 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for WaylandState {
                 width,
                 height,
             } => {
+                let is_current = state.surfaces.get(output_idx).is_some_and(|out| {
+                    out.attached
+                        && out
+                            .layer_surface
+                            .as_ref()
+                            .is_some_and(|ls| ls.id() == proxy.id())
+                });
+                if !is_current {
+                    return;
+                }
+
                 proxy.ack_configure(serial);
 
                 let mut opaque_update: Option<(WlSurface, u32, u32)> = None;
@@ -1639,8 +1967,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for WaylandState {
                             if cur_w != phys_w || cur_h != phys_h {
                                 egl.resize(phys_w, phys_h, 0, 0);
                             }
-                        } else {
-                            match WlEglSurface::new(out.wl_surface.id(), phys_w, phys_h) {
+                        } else if let Some(ref wl_surf) = out.wl_surface {
+                            match WlEglSurface::new(wl_surf.id(), phys_w, phys_h) {
                                 Ok(egl) => {
                                     out.egl_surface = Some(egl);
                                 }
@@ -1656,7 +1984,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for WaylandState {
                     }
 
                     if out.scaling != ScalingMode::Fit {
-                        opaque_update = Some((out.wl_surface.clone(), out.width, out.height));
+                        if let Some(ref wl_surf) = out.wl_surface {
+                            opaque_update = Some((wl_surf.clone(), out.width, out.height));
+                        }
                     }
 
                     trace!(
@@ -1664,6 +1994,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for WaylandState {
                         width = out.width,
                         height = out.height,
                         scale = out.scale,
+                        generation = out.generation,
                         "layer surface configured"
                     );
                 }
@@ -1673,19 +2004,25 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for WaylandState {
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
+                let is_current = state.surfaces.get(output_idx).is_some_and(|out| {
+                    out.attached
+                        && out
+                            .layer_surface
+                            .as_ref()
+                            .is_some_and(|ls| ls.id() == proxy.id())
+                });
+                if !is_current {
+                    return;
+                }
+
                 if let Some(out) = state.surfaces.get_mut(output_idx) {
-                    warn!(output = %out.name, "layer surface closed by compositor");
-                    out.closed = true;
+                    warn!(
+                        output = %out.name,
+                        "layer surface closed by compositor; detaching output and waiting for reattach"
+                    );
+                    out.detach(true);
                 }
-                if state
-                    .hovered_pointer
-                    .is_some_and(|(idx, _, _)| idx == output_idx)
-                {
-                    state.hovered_pointer = None;
-                    state
-                        .pointer_events
-                        .push(WaylandPointerEvent::Leave { output_idx });
-                }
+                state.clear_hover_for_output(output_idx);
             }
             _ => {}
         }

@@ -347,4 +347,55 @@ mod tests {
         let (u, v) = dp3.normalized_cursor((5200.0, 1280.0));
         assert!((u - 0.5).abs() < 1e-6 && (v - 0.5).abs() < 1e-6);
     }
+
+    #[test]
+    fn reattach_backoff_policy_immediate_for_new_global_and_delayed_for_same_global() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        // Never closed -> attach immediately.
+        assert!(client::should_reattach_now(None, 42, t0));
+        // New wl_output global appeared -> attach immediately (0ms backoff).
+        assert!(client::should_reattach_now(Some((42, t0)), 57, t0));
+        // Same wl_output global immediately after Closed -> wait.
+        assert!(!client::should_reattach_now(
+            Some((42, t0)),
+            42,
+            t0 + Duration::from_millis(100)
+        ));
+        // Same wl_output global after backoff expires -> retry attach.
+        assert!(client::should_reattach_now(
+            Some((42, t0)),
+            42,
+            t0 + client::REATTACH_SAME_GLOBAL_BACKOFF
+        ));
+    }
+
+    #[test]
+    fn wayland_connect_creates_detached_slot_for_absent_monitor() {
+        if std::env::var("WAYLAND_DISPLAY").is_err() {
+            return;
+        }
+
+        let reqs = [MonitorRequest {
+            output_name: "HDMI-ABSENT-HOTPLUG-TEST".to_string(),
+            scaling: ScalingMode::Fill,
+            mode: SurfaceMode::DirectVideo,
+        }];
+        let mut app = WaylandApp::connect(&reqs, "background")
+            .expect("connect with absent monitor should succeed with detached slot");
+        assert_eq!(app.outputs().len(), 1);
+        let out = &app.outputs()[0];
+        assert_eq!(out.name, "HDMI-ABSENT-HOTPLUG-TEST");
+        assert!(!out.attached);
+        assert!(!out.configured);
+        assert_eq!(out.generation, 0);
+        assert!(!app.any_closed());
+        assert!(app.all_detached());
+        assert!(app.has_detached());
+
+        app.dispatch_pending()
+            .expect("dispatch_pending with detached slot");
+        assert_eq!(app.try_reattach_detached(), 0);
+    }
 }

@@ -840,6 +840,7 @@ struct MonitorTarget {
     scaling: ScalingMode,
     clamp: ClampMode,
     egl_surface: Option<egl::Surface>,
+    surface_generation: u64,
 }
 
 struct VideoRuntime {
@@ -995,7 +996,7 @@ fn is_monitor_visible(
     hypr: &HyprlandTracker,
     perf: &PerfConfig,
 ) -> bool {
-    if info.closed || !info.configured {
+    if !info.attached || info.closed || !info.configured {
         return false;
     }
     if perf.fullscreen_pause && hypr.is_occluded(&info.name) {
@@ -1206,6 +1207,32 @@ fn compute_normalized_pointer(
     Vec2::splat(0.5)
 }
 
+fn update_video_max_output_size(
+    decoder: &mut VideoDecoder,
+    targets: &[MonitorTarget],
+    outputs: &[OutputSurfaceInfo],
+    max_render_height: u32,
+) {
+    let (mut cap_w, mut cap_h) = (0u32, 0u32);
+    for t in targets {
+        if let Some(o) = outputs.get(t.output_idx) {
+            if o.attached && o.configured {
+                cap_w = cap_w.max(o.physical_width);
+                cap_h = cap_h.max(o.physical_height);
+            }
+        }
+    }
+    if cap_w > 0 && cap_h > 0 {
+        let max_h = cap_h.min(max_render_height);
+        let max_w = if max_h < cap_h {
+            ((cap_w as f64) * (max_h as f64 / cap_h as f64)).round() as u32
+        } else {
+            cap_w
+        };
+        decoder.set_max_output_size(max_w, max_h);
+    }
+}
+
 fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) -> Result<()> {
     install_signal_handlers();
 
@@ -1246,6 +1273,7 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
             scaling: assign.scaling,
             clamp: assign.clamp,
             egl_surface: None,
+            surface_generation: 0,
         });
     }
 
@@ -1287,24 +1315,26 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
             WallpaperKind::Video => {
                 let video_path = resolve_video_path(&project)?;
                 let mut decoder = VideoDecoder::open_file(&video_path, true)?;
-                // Cap VA-API VPP output to the largest monitor displaying this video
+                // Cap VA-API VPP output to the largest attached monitor displaying this video
                 // (never push 4K DMABUFs to 1440p/1080p monitors!).
-                let (mut cap_w, mut cap_h) = (0u32, 0u32);
-                for t in &targets {
-                    if let Some(o) = wayland.outputs().get(t.output_idx) {
-                        cap_w = cap_w.max(o.physical_width);
-                        cap_h = cap_h.max(o.physical_height);
+                for t in &mut targets {
+                    if let Some(o) = outputs_snapshot.get(t.output_idx) {
+                        if o.attached && o.configured {
+                            t.surface_generation = o.generation;
+                        } else {
+                            info!(
+                                output = %t.output_name,
+                                "video monitor not yet attached at startup; will attach on hotplug"
+                            );
+                        }
                     }
                 }
-                if cap_w > 0 && cap_h > 0 {
-                    let max_h = cap_h.min(args.perf.max_render_height);
-                    let max_w = if max_h < cap_h {
-                        ((cap_w as f64) * (max_h as f64 / cap_h as f64)).round() as u32
-                    } else {
-                        cap_w
-                    };
-                    decoder.set_max_output_size(max_w, max_h);
-                }
+                update_video_max_output_size(
+                    &mut decoder,
+                    &targets,
+                    &outputs_snapshot,
+                    args.perf.max_render_height,
+                );
                 let vinfo = decoder.info();
                 let video_fps = if vinfo.fps.is_finite() && vinfo.fps > 0.5 {
                     vinfo.fps.min(240.0)
@@ -1343,22 +1373,31 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
                     .ok_or_else(|| anyhow!("internal error: missing EGL context for scene"))?;
 
                 for target in &mut targets {
-                    let egl_win_ptr = outputs_snapshot
-                        .get(target.output_idx)
-                        .and_then(|o| o.egl_window_ptr)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "missing wl_egl_window for scene monitor `{}`",
+                    let Some(out_info) = outputs_snapshot.get(target.output_idx) else {
+                        continue;
+                    };
+                    if out_info.attached && out_info.configured {
+                        let Some(egl_win_ptr) = out_info.egl_window_ptr else {
+                            warn!(
+                                output = %target.output_name,
+                                "missing wl_egl_window for scene monitor at startup; will retry on hotplug"
+                            );
+                            continue;
+                        };
+                        let surf = egl.create_window_surface(egl_win_ptr).with_context(|| {
+                            format!(
+                                "create EGL window surface for monitor `{}`",
                                 target.output_name
                             )
                         })?;
-                    let surf = egl.create_window_surface(egl_win_ptr).with_context(|| {
-                        format!(
-                            "create EGL window surface for monitor `{}`",
-                            target.output_name
-                        )
-                    })?;
-                    target.egl_surface = Some(surf);
+                        target.egl_surface = Some(surf);
+                        target.surface_generation = out_info.generation;
+                    } else {
+                        info!(
+                            output = %target.output_name,
+                            "scene monitor not yet attached at startup; will attach on hotplug"
+                        );
+                    }
                 }
 
                 let (rw, rh) = compute_scene_render_size(
@@ -1438,16 +1477,106 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
             warn!(error = %err, "Wayland dispatch error; exiting");
             break;
         }
-        if wayland.any_closed() {
-            info!("Wayland layer surface closed by compositor; shutting down");
-            break;
+
+        let tick_now = Instant::now();
+
+        // Sync monitor hotplug detach / reattach state for every wallpaper instance.
+        // Never shut down when a monitor drops: destroy stale EGL surfaces cleanly while
+        // other monitors keep playing, and immediately recreate/re-present on reattach!
+        {
+            let outputs = wayland.outputs();
+            for inst in &mut instances {
+                let is_scene = matches!(inst.runtime, WallpaperRuntime::Scene(_));
+                let mut video_reattached = false;
+                let mut scene_reattached = false;
+
+                for t in &mut inst.targets {
+                    let Some(out) = outputs.get(t.output_idx) else {
+                        continue;
+                    };
+
+                    if !out.attached {
+                        if let Some(old_surf) = t.egl_surface.take() {
+                            if let Some(ref egl) = egl_ctx {
+                                let _ = egl.make_current(None);
+                                if let Err(err) = egl.destroy_surface(old_surf) {
+                                    warn!(
+                                        output = %t.output_name,
+                                        error = %err,
+                                        "failed to destroy detached EGL window surface"
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if out.attached && out.configured && t.surface_generation != out.generation {
+                        if is_scene {
+                            if let Some(ref egl) = egl_ctx {
+                                if let Some(old_surf) = t.egl_surface.take() {
+                                    let _ = egl.make_current(None);
+                                    let _ = egl.destroy_surface(old_surf);
+                                }
+                                if let Some(egl_win_ptr) = out.egl_window_ptr {
+                                    match egl.create_window_surface(egl_win_ptr) {
+                                        Ok(new_surf) => {
+                                            t.egl_surface = Some(new_surf);
+                                            t.surface_generation = out.generation;
+                                            scene_reattached = true;
+                                            info!(
+                                                output = %t.output_name,
+                                                generation = out.generation,
+                                                width = out.physical_width,
+                                                height = out.physical_height,
+                                                "reattached scene surface after monitor hotplug"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                output = %t.output_name,
+                                                error = %err,
+                                                "failed to recreate EGL window surface after monitor hotplug"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            t.surface_generation = out.generation;
+                            video_reattached = true;
+                            info!(
+                                output = %t.output_name,
+                                generation = out.generation,
+                                width = out.physical_width,
+                                height = out.physical_height,
+                                "reattached video surface after monitor hotplug"
+                            );
+                        }
+                    }
+                }
+
+                if video_reattached {
+                    if let WallpaperRuntime::Video(ref mut video) = inst.runtime {
+                        update_video_max_output_size(
+                            &mut video.decoder,
+                            &inst.targets,
+                            outputs,
+                            args.perf.max_render_height,
+                        );
+                    }
+                    inst.next_frame_at = tick_now;
+                }
+                if scene_reattached {
+                    inst.next_frame_at = tick_now;
+                }
+            }
         }
 
         // Drain native `wl_pointer` events (hover/motion/button click & drag on bare desktop).
         let pointer_events = wayland.drain_pointer_events();
         let hovered_pointer = wayland.hovered_pointer();
 
-        let tick_now = Instant::now();
         let mut any_scene_visible = false;
         let mut active_monitors = 0usize;
         let mut paused_monitors = 0usize;
@@ -1667,6 +1796,15 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
                                     if let Err(err) =
                                         wayland.present_dmabuf(t.output_idx, &dmabuf, t.scaling)
                                     {
+                                        // If this monitor just detached mid-tick, skip it cleanly
+                                        // without disabling zero-copy DMABUF for other monitors.
+                                        if !wayland
+                                            .outputs()
+                                            .get(t.output_idx)
+                                            .is_some_and(|o| o.attached)
+                                        {
+                                            continue;
+                                        }
                                         if !video.dmabuf_warned {
                                             warn!(
                                                 id = %inst.project.id,
@@ -1999,6 +2137,8 @@ mod tests {
                 frame_ready: true,
                 dpms_on: true,
                 closed: false,
+                attached: true,
+                generation: 1,
             },
             OutputSurfaceInfo {
                 name: "HDMI-A-2".into(),
@@ -2016,6 +2156,8 @@ mod tests {
                 frame_ready: true,
                 dpms_on: true,
                 closed: false,
+                attached: true,
+                generation: 1,
             },
         ];
         let targets = vec![
@@ -2025,6 +2167,7 @@ mod tests {
                 scaling: ScalingMode::Fill,
                 clamp: ClampMode::Clamp,
                 egl_surface: None,
+                surface_generation: 1,
             },
             MonitorTarget {
                 output_idx: 1,
@@ -2032,6 +2175,7 @@ mod tests {
                 scaling: ScalingMode::Fill,
                 clamp: ClampMode::Clamp,
                 egl_surface: None,
+                surface_generation: 1,
             },
         ];
         assert_eq!(compute_scene_render_size(&targets, &outputs, 1440), (2560, 1440));
@@ -2150,6 +2294,8 @@ mod tests {
                 frame_ready: true,
                 dpms_on: true,
                 closed: false,
+                attached: true,
+                generation: 1,
             },
             OutputSurfaceInfo {
                 name: "HDMI-A-2".into(),
@@ -2167,6 +2313,8 @@ mod tests {
                 frame_ready: true,
                 dpms_on: true,
                 closed: false,
+                attached: true,
+                generation: 1,
             },
         ];
         let targets = vec![
@@ -2176,6 +2324,7 @@ mod tests {
                 scaling: ScalingMode::Fill,
                 clamp: ClampMode::Clamp,
                 egl_surface: None,
+                surface_generation: 1,
             },
             MonitorTarget {
                 output_idx: 1,
@@ -2183,6 +2332,7 @@ mod tests {
                 scaling: ScalingMode::Fill,
                 clamp: ClampMode::Clamp,
                 egl_surface: None,
+                surface_generation: 1,
             },
         ];
         let hypr = HyprlandTracker::connect(false);
@@ -2246,6 +2396,72 @@ mod tests {
         assert!(
             p_edge.x.abs() < 1e-5 && (p_edge.y - 0.5).abs() < 1e-5,
             "shared edge expected (0.0, 0.5), got {p_edge:?}"
+        );
+    }
+
+    #[test]
+    fn hotplug_detached_monitor_is_not_visible_and_render_size_falls_back_cleanly() {
+        let hypr = HyprlandTracker::connect(false);
+        let perf = PerfConfig {
+            fullscreen_pause: false,
+            dpms_pause: false,
+            ..PerfConfig::default()
+        };
+
+        let attached_ok = OutputSurfaceInfo {
+            name: "DP-2".into(),
+            width: 2560,
+            height: 1440,
+            physical_width: 2560,
+            physical_height: 1440,
+            x: 0,
+            y: 0,
+            scale: 1,
+            mode: SurfaceMode::DirectVideo,
+            scaling: ScalingMode::Fill,
+            egl_window_ptr: None,
+            configured: true,
+            frame_ready: true,
+            dpms_on: true,
+            closed: false,
+            attached: true,
+            generation: 1,
+        };
+        let detached = OutputSurfaceInfo {
+            name: "HDMI-A-2".into(),
+            width: 0,
+            height: 0,
+            physical_width: 0,
+            physical_height: 0,
+            x: 0,
+            y: 0,
+            scale: 1,
+            mode: SurfaceMode::DirectVideo,
+            scaling: ScalingMode::Fill,
+            egl_window_ptr: None,
+            configured: false,
+            frame_ready: false,
+            dpms_on: true,
+            closed: true,
+            attached: false,
+            generation: 1,
+        };
+
+        assert!(is_monitor_visible(&attached_ok, &hypr, &perf));
+        assert!(!is_monitor_visible(&detached, &hypr, &perf));
+
+        // When all targets are detached at boot (0x0), scene render size falls back to 1920x1080.
+        let targets = vec![MonitorTarget {
+            output_idx: 0,
+            output_name: "HDMI-A-2".into(),
+            scaling: ScalingMode::Fill,
+            clamp: ClampMode::Clamp,
+            egl_surface: None,
+            surface_generation: 0,
+        }];
+        assert_eq!(
+            compute_scene_render_size(&targets, &[detached], 1440),
+            (1920, 1080)
         );
     }
 }

@@ -30,20 +30,28 @@
 #define WPE_MAX_DMABUF_PLANES 4
 #define WPE_VPP_RING_SIZE 3
 
+#define WPE_HW_NONE  0
+#define WPE_HW_VAAPI 1
+#define WPE_HW_NVDEC 2
+
 typedef struct WpeVideoInfo {
     uint32_t width;
     uint32_t height;
     double fps;
     int32_t hw_accel;
+    int32_t hw_backend;
     char codec_name[64];
 } WpeVideoInfo;
 
 typedef struct WpeFrameMeta {
     uint32_t width;
     uint32_t height;
+    uint32_t out_width;
+    uint32_t out_height;
     double pts_sec;
     double duration_sec;
     int32_t is_hw_vaapi;
+    int32_t hw_backend;
 } WpeFrameMeta;
 
 typedef struct WpeDmaBufPlaneDesc {
@@ -85,6 +93,7 @@ typedef struct WpeVideoCtx {
     AVBufferRef *hw_device_ctx;
     enum AVPixelFormat hw_pix_fmt;
     int hw_active;
+    int hw_backend;
 
     AVPacket *pkt;
     AVFrame *frame;
@@ -201,6 +210,7 @@ static enum AVPixelFormat wpe_get_hw_format(AVCodecContext *avctx,
     // Hardware format unavailable for this stream/profile; fall back to software.
     if (ctx) {
         ctx->hw_active = 0;
+        ctx->hw_backend = WPE_HW_NONE;
     }
     for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(*p);
@@ -211,7 +221,29 @@ static enum AVPixelFormat wpe_get_hw_format(AVCodecContext *avctx,
     return avcodec_default_get_format(avctx, pix_fmts);
 }
 
-static int try_init_vaapi_device(WpeVideoCtx *ctx) {
+static int str_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || needle[0] == '\0') {
+        return 0;
+    }
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0') {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int try_init_vaapi_device(WpeVideoCtx *ctx, int allow_nvidia_vaapi) {
     const char *env_dev = getenv("WPE_DRM_DEVICE");
     const char *candidates[4];
     int count = 0;
@@ -229,18 +261,144 @@ static int try_init_vaapi_device(WpeVideoCtx *ctx) {
                                          NULL,
                                          0);
         if (ret == 0 && ctx->hw_device_ctx != NULL) {
+            if (!allow_nvidia_vaapi && ctx->hw_device_ctx->data) {
+                AVHWDeviceContext *dev_ctx = (AVHWDeviceContext *)ctx->hw_device_ctx->data;
+                if (dev_ctx->hwctx) {
+                    AVVAAPIDeviceContext *va_dev = (AVVAAPIDeviceContext *)dev_ctx->hwctx;
+                    const char *vendor = va_dev->display ? vaQueryVendorString(va_dev->display) : NULL;
+                    // Skip nvidia-vaapi-driver in auto mode (it lacks VA-API VPP) so we use
+                    // native FFmpeg NVDEC (AV_HWDEVICE_TYPE_CUDA) instead.
+                    if (vendor && (str_contains_ci(vendor, "nvidia") || str_contains_ci(vendor, "nvdec"))) {
+                        av_buffer_unref(&ctx->hw_device_ctx);
+                        continue;
+                    }
+                }
+            }
             return 0;
         }
     }
     return -1;
 }
 
+static int try_init_cuda_device(WpeVideoCtx *ctx) {
+    const char *env_dev = getenv("WPE_CUDA_DEVICE");
+    const char *dev = (env_dev && env_dev[0] != '\0') ? env_dev : NULL;
+    int ret = av_hwdevice_ctx_create(&ctx->hw_device_ctx,
+                                     AV_HWDEVICE_TYPE_CUDA,
+                                     dev,
+                                     NULL,
+                                     0);
+    if (ret == 0 && ctx->hw_device_ctx != NULL) {
+        return 0;
+    }
+    return -1;
+}
+
+static int try_open_hw_backend(WpeVideoCtx *ctx,
+                               const AVCodec *decoder,
+                               AVStream *stream,
+                               enum AVHWDeviceType dev_type,
+                               int backend_id,
+                               int allow_nvidia_vaapi) {
+    enum AVPixelFormat hw_fmt = AV_PIX_FMT_NONE;
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *config = avcodec_get_hw_config(decoder, i);
+        if (!config) {
+            break;
+        }
+        if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+            config->device_type == dev_type) {
+            hw_fmt = config->pix_fmt;
+            break;
+        }
+    }
+    if (hw_fmt == AV_PIX_FMT_NONE) {
+        return -1;
+    }
+
+    int init_rc = (dev_type == AV_HWDEVICE_TYPE_VAAPI)
+                      ? try_init_vaapi_device(ctx, allow_nvidia_vaapi)
+                      : try_init_cuda_device(ctx);
+    if (init_rc != 0) {
+        return -1;
+    }
+
+    ctx->codec_ctx = avcodec_alloc_context3(decoder);
+    if (!ctx->codec_ctx) {
+        av_buffer_unref(&ctx->hw_device_ctx);
+        return -1;
+    }
+
+    if (avcodec_parameters_to_context(ctx->codec_ctx, stream->codecpar) < 0) {
+        avcodec_free_context(&ctx->codec_ctx);
+        av_buffer_unref(&ctx->hw_device_ctx);
+        return -1;
+    }
+
+    ctx->hw_pix_fmt = hw_fmt;
+    ctx->hw_active = 1;
+    ctx->hw_backend = backend_id;
+    ctx->codec_ctx->hw_device_ctx = av_buffer_ref(ctx->hw_device_ctx);
+    ctx->codec_ctx->opaque = ctx;
+    ctx->codec_ctx->get_format = wpe_get_hw_format;
+    ctx->codec_ctx->extra_hw_frames = 4;
+
+    if (avcodec_open2(ctx->codec_ctx, decoder, NULL) < 0) {
+        avcodec_free_context(&ctx->codec_ctx);
+        av_buffer_unref(&ctx->hw_device_ctx);
+        ctx->hw_pix_fmt = AV_PIX_FMT_NONE;
+        ctx->hw_active = 0;
+        ctx->hw_backend = WPE_HW_NONE;
+        return -1;
+    }
+
+    return 0;
+}
+
 static int open_codec_internal(WpeVideoCtx *ctx,
                                const AVCodec *decoder,
                                AVStream *stream,
-                               int try_vaapi,
+                               int try_hwaccel,
                                char *err_buf,
                                size_t err_buf_len) {
+    ctx->hw_pix_fmt = AV_PIX_FMT_NONE;
+    ctx->hw_active = 0;
+    ctx->hw_backend = WPE_HW_NONE;
+
+    if (try_hwaccel) {
+        const char *env_hw = getenv("WPE_HWACCEL");
+        int want_vaapi = 1;
+        int want_nvdec = 1;
+        int allow_nvidia_vaapi = 0;
+
+        if (env_hw && env_hw[0] != '\0') {
+            if (str_contains_ci(env_hw, "none") ||
+                str_contains_ci(env_hw, "soft") ||
+                str_contains_ci(env_hw, "cpu") ||
+                strcmp(env_hw, "0") == 0) {
+                want_vaapi = 0;
+                want_nvdec = 0;
+            } else if (str_contains_ci(env_hw, "nvdec") || str_contains_ci(env_hw, "cuda")) {
+                want_vaapi = 0;
+                want_nvdec = 1;
+            } else if (str_contains_ci(env_hw, "vaapi")) {
+                want_vaapi = 1;
+                want_nvdec = 0;
+                allow_nvidia_vaapi = 1;
+            }
+        }
+
+        if (want_vaapi &&
+            try_open_hw_backend(ctx, decoder, stream, AV_HWDEVICE_TYPE_VAAPI, WPE_HW_VAAPI, allow_nvidia_vaapi) == 0) {
+            return 0;
+        }
+        if (want_nvdec &&
+            try_open_hw_backend(ctx, decoder, stream, AV_HWDEVICE_TYPE_CUDA, WPE_HW_NVDEC, 0) == 0) {
+            return 0;
+        }
+    }
+
+    // Multithreaded software CPU fallback.
     ctx->codec_ctx = avcodec_alloc_context3(decoder);
     if (!ctx->codec_ctx) {
         write_err(err_buf, err_buf_len, "avcodec_alloc_context3 failed");
@@ -253,61 +411,8 @@ static int open_codec_internal(WpeVideoCtx *ctx,
         return -1;
     }
 
-    ctx->hw_pix_fmt = AV_PIX_FMT_NONE;
-    ctx->hw_active = 0;
-
-    if (try_vaapi) {
-        for (int i = 0;; i++) {
-            const AVCodecHWConfig *config = avcodec_get_hw_config(decoder, i);
-            if (!config) {
-                break;
-            }
-            if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
-                config->device_type == AV_HWDEVICE_TYPE_VAAPI) {
-                ctx->hw_pix_fmt = config->pix_fmt;
-                break;
-            }
-        }
-
-        if (ctx->hw_pix_fmt != AV_PIX_FMT_NONE && try_init_vaapi_device(ctx) == 0) {
-            ctx->codec_ctx->hw_device_ctx = av_buffer_ref(ctx->hw_device_ctx);
-            ctx->codec_ctx->opaque = ctx;
-            ctx->codec_ctx->get_format = wpe_get_hw_format;
-            ctx->codec_ctx->extra_hw_frames = 4;
-            ctx->hw_active = 1;
-        } else {
-            ctx->hw_pix_fmt = AV_PIX_FMT_NONE;
-            ctx->hw_active = 0;
-        }
-    }
-
-    if (!ctx->hw_active) {
-        // Auto-detect thread count for fast CPU fallback.
-        ctx->codec_ctx->thread_count = 0;
-    }
-
+    ctx->codec_ctx->thread_count = 0;
     ret = avcodec_open2(ctx->codec_ctx, decoder, NULL);
-    if (ret < 0 && ctx->hw_active) {
-        // Retry in software mode if VA-API codec open failed.
-        avcodec_free_context(&ctx->codec_ctx);
-        av_buffer_unref(&ctx->hw_device_ctx);
-        ctx->hw_pix_fmt = AV_PIX_FMT_NONE;
-        ctx->hw_active = 0;
-
-        ctx->codec_ctx = avcodec_alloc_context3(decoder);
-        if (!ctx->codec_ctx) {
-            write_err(err_buf, err_buf_len, "avcodec_alloc_context3 failed on software fallback");
-            return -1;
-        }
-        ret = avcodec_parameters_to_context(ctx->codec_ctx, stream->codecpar);
-        if (ret < 0) {
-            write_av_err(err_buf, err_buf_len, "avcodec_parameters_to_context failed", ret);
-            return -1;
-        }
-        ctx->codec_ctx->thread_count = 0;
-        ret = avcodec_open2(ctx->codec_ctx, decoder, NULL);
-    }
-
     if (ret < 0) {
         write_av_err(err_buf, err_buf_len, "avcodec_open2 failed", ret);
         return -1;
@@ -470,21 +575,14 @@ void wpe_vid_set_max_output_size(WpeVideoCtx *ctx, uint32_t max_w, uint32_t max_
     ctx->max_out_h = max_h;
 }
 
-static int vpp_convert_to_rgb32(WpeVideoCtx *ctx,
-                                VADisplay va_dpy,
-                                VASurfaceID src_surf,
+static void compute_scaled_size(const WpeVideoCtx *ctx,
                                 uint32_t src_w,
                                 uint32_t src_h,
-                                VASurfaceID *out_surf,
                                 uint32_t *out_w,
                                 uint32_t *out_h) {
-    if (ctx->vpp_failed) {
-        return -1;
-    }
-
     uint32_t dst_w = src_w;
     uint32_t dst_h = src_h;
-    if (ctx->max_out_w > 0 && ctx->max_out_h > 0 &&
+    if (ctx && ctx->max_out_w > 0 && ctx->max_out_h > 0 &&
         (src_w > ctx->max_out_w || src_h > ctx->max_out_h)) {
         if ((uint64_t)ctx->max_out_w * (uint64_t)src_h <=
             (uint64_t)ctx->max_out_h * (uint64_t)src_w) {
@@ -501,6 +599,25 @@ static int vpp_convert_to_rgb32(WpeVideoCtx *ctx,
             dst_h = 2;
         }
     }
+    *out_w = dst_w;
+    *out_h = dst_h;
+}
+
+static int vpp_convert_to_rgb32(WpeVideoCtx *ctx,
+                                VADisplay va_dpy,
+                                VASurfaceID src_surf,
+                                uint32_t src_w,
+                                uint32_t src_h,
+                                VASurfaceID *out_surf,
+                                uint32_t *out_w,
+                                uint32_t *out_h) {
+    if (ctx->vpp_failed) {
+        return -1;
+    }
+
+    uint32_t dst_w = src_w;
+    uint32_t dst_h = src_h;
+    compute_scaled_size(ctx, src_w, src_h, &dst_w, &dst_h);
 
     if (vpp_init(ctx, va_dpy, dst_w, dst_h) < 0) {
         return -1;
@@ -732,6 +849,7 @@ int32_t wpe_vid_get_info(const WpeVideoCtx *ctx, WpeVideoInfo *out_info) {
     out_info->height = ctx->height;
     out_info->fps = ctx->fps;
     out_info->hw_accel = ctx->hw_active ? 1 : 0;
+    out_info->hw_backend = ctx->hw_active ? ctx->hw_backend : WPE_HW_NONE;
     snprintf(out_info->codec_name, sizeof(out_info->codec_name), "%s", ctx->codec_name);
     return 0;
 }
@@ -767,7 +885,16 @@ int32_t wpe_vid_decode_next(WpeVideoCtx *ctx,
             ctx->has_frame = 1;
             ctx->width = (uint32_t)ctx->frame->width;
             ctx->height = (uint32_t)ctx->frame->height;
-            ctx->hw_active = (ctx->frame->format == AV_PIX_FMT_VAAPI) ? 1 : 0;
+            if (ctx->frame->format == AV_PIX_FMT_VAAPI) {
+                ctx->hw_active = 1;
+                ctx->hw_backend = WPE_HW_VAAPI;
+            } else if (ctx->frame->format == AV_PIX_FMT_CUDA) {
+                ctx->hw_active = 1;
+                ctx->hw_backend = WPE_HW_NVDEC;
+            } else {
+                ctx->hw_active = 0;
+                ctx->hw_backend = WPE_HW_NONE;
+            }
 
             int64_t ts = ctx->frame->best_effort_timestamp;
             if (ts == AV_NOPTS_VALUE) {
@@ -789,11 +916,18 @@ int32_t wpe_vid_decode_next(WpeVideoCtx *ctx,
             ctx->last_pts_sec = pts_sec;
             ctx->last_duration_sec = duration_sec;
 
+            uint32_t out_w = ctx->width;
+            uint32_t out_h = ctx->height;
+            compute_scaled_size(ctx, ctx->width, ctx->height, &out_w, &out_h);
+
             out_meta->width = ctx->width;
             out_meta->height = ctx->height;
+            out_meta->out_width = out_w;
+            out_meta->out_height = out_h;
             out_meta->pts_sec = pts_sec;
             out_meta->duration_sec = duration_sec;
-            out_meta->is_hw_vaapi = ctx->hw_active ? 1 : 0;
+            out_meta->is_hw_vaapi = (ctx->hw_backend == WPE_HW_VAAPI) ? 1 : 0;
+            out_meta->hw_backend = ctx->hw_backend;
             return 0;
         }
 
@@ -972,17 +1106,19 @@ int32_t wpe_vid_export_dmabuf(WpeVideoCtx *ctx,
 
     // Convert NV12/YUV -> native XRGB8888 (XR24) on GPU via VA-API VPP so Wayland
     // compositors (e.g. Hyprland) receive an RGB DMABUF directly instead of sampling
-    // NV12 plane 0 as a single red R8 channel!
-    VASurfaceID export_surf = surf_id;
+    // NV12 plane 0 as a single red R8 channel. If VPP is unavailable, fail DMABUF
+    // export cleanly so the caller falls back to accurate RGBA conversion.
     uint32_t vis_w = (uint32_t)ctx->frame->width;
     uint32_t vis_h = (uint32_t)ctx->frame->height;
     uint32_t out_w = vis_w;
     uint32_t out_h = vis_h;
     VASurfaceID rgb_surf = VA_INVALID_SURFACE;
-    if (vis_w > 0 && vis_h > 0 &&
-        vpp_convert_to_rgb32(ctx, va_dpy, surf_id, vis_w, vis_h, &rgb_surf, &out_w, &out_h) == 0) {
-        export_surf = rgb_surf;
+    if (vis_w == 0 || vis_h == 0 ||
+        vpp_convert_to_rgb32(ctx, va_dpy, surf_id, vis_w, vis_h, &rgb_surf, &out_w, &out_h) != 0) {
+        write_err(err_buf, err_buf_len, "VA-API VPP RGB32 conversion unavailable");
+        return -1;
     }
+    VASurfaceID export_surf = rgb_surf;
 
     VADRMPRIMESurfaceDescriptor prime;
     memset(&prime, 0, sizeof(prime));
@@ -1114,7 +1250,9 @@ int32_t wpe_vid_get_rgba(WpeVideoCtx *ctx,
     }
 
     AVFrame *src = ctx->frame;
-    if (ctx->frame->format == AV_PIX_FMT_VAAPI) {
+    if (ctx->frame->hw_frames_ctx != NULL ||
+        ctx->frame->format == AV_PIX_FMT_VAAPI ||
+        ctx->frame->format == AV_PIX_FMT_CUDA) {
         av_frame_unref(ctx->sw_frame);
         int ret = av_hwframe_transfer_data(ctx->sw_frame, ctx->frame, 0);
         if (ret < 0) {
@@ -1131,7 +1269,11 @@ int32_t wpe_vid_get_rgba(WpeVideoCtx *ctx,
         return -1;
     }
 
-    size_t required = (size_t)src->width * (size_t)src->height * 4;
+    uint32_t dst_w = (uint32_t)src->width;
+    uint32_t dst_h = (uint32_t)src->height;
+    compute_scaled_size(ctx, (uint32_t)src->width, (uint32_t)src->height, &dst_w, &dst_h);
+
+    size_t required = (size_t)dst_w * (size_t)dst_h * 4;
     if (out_buf_len < required) {
         write_err(err_buf, err_buf_len, "output RGBA buffer too small");
         return -1;
@@ -1139,15 +1281,18 @@ int32_t wpe_vid_get_rgba(WpeVideoCtx *ctx,
 
     int jpeg_full = 0;
     enum AVPixelFormat src_fmt = normalize_sws_format((enum AVPixelFormat)src->format, &jpeg_full);
+    int sws_flags = (dst_w != (uint32_t)src->width || dst_h != (uint32_t)src->height)
+                        ? SWS_FAST_BILINEAR
+                        : SWS_BILINEAR;
 
     ctx->sws_ctx = sws_getCachedContext(ctx->sws_ctx,
                                         src->width,
                                         src->height,
                                         src_fmt,
-                                        src->width,
-                                        src->height,
+                                        (int)dst_w,
+                                        (int)dst_h,
                                         AV_PIX_FMT_RGBA,
-                                        SWS_BILINEAR,
+                                        sws_flags,
                                         NULL,
                                         NULL,
                                         NULL);
@@ -1179,7 +1324,7 @@ int32_t wpe_vid_get_rgba(WpeVideoCtx *ctx,
     sws_setColorspaceDetails(ctx->sws_ctx, inv_table, src_range, table, 1, 0, 1 << 16, 1 << 16);
 
     uint8_t *dst_data[4] = {out_rgba_buf, NULL, NULL, NULL};
-    int dst_linesize[4] = {src->width * 4, 0, 0, 0};
+    int dst_linesize[4] = {(int)dst_w * 4, 0, 0, 0};
 
     int out_h = sws_scale(ctx->sws_ctx,
                           (const uint8_t *const *)src->data,

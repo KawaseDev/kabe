@@ -192,7 +192,7 @@ kabe --list-properties 2405325321
 ## GPU Compatibility
 
 - **AMD / Intel (Mesa + VA-API):** Full support, including zero-copy VA-API video decode, VPP scaling, and `EGLImageKHR` video textures. Developed and tested on AMD RDNA 4 (RX 9070 XT, Mesa 26.3).
-- **NVIDIA:** Scene wallpapers use standard `EGL_PLATFORM_WAYLAND_KHR` + OpenGL 4.6 Core and work on NVIDIA Wayland drivers (with `nvidia-drm.modeset=1`). Video wallpapers automatically fall back to software FFmpeg decoding and `wl_shm` presentation because NVIDIA proprietary drivers do not ship native VA-API VPP. Native NVDEC support and NVIDIA testing PRs are welcome.
+- **NVIDIA (Wayland + NVDEC):** Scene wallpapers render through standard `EGL_PLATFORM_WAYLAND_KHR` + OpenGL 4.6 Core (requires `nvidia-drm.modeset=1`, 555+ explicit sync driver recommended). Video wallpapers and embedded MP4 scene textures automatically use FFmpeg NVDEC (`AV_HWDEVICE_TYPE_CUDA`) hardware decoding via FFmpeg's dynamic CUDA loader (no CUDA Toolkit build dependency required), downscaling output to monitor resolution before upload. Set `WPE_HWACCEL=vaapi|nvdec|none` or `WPE_CUDA_DEVICE=<idx>` to override automatic backend selection.
 
 ## Contributing
 

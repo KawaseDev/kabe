@@ -6,7 +6,7 @@ use glam::{Vec2, Vec4};
 use glow::HasContext;
 use tracing::{debug, warn};
 use wpe_formats::{SpriteFrame, TexFile, TexFlags, TexFormat, TexMipmap, TexPayload};
-use wpe_video::{AnimatedImage, DecodedFrame, DmaBufFrame, VideoDecoder, VideoInfo};
+use wpe_video::{AnimatedImage, DecodedFrame, DmaBufFrame, HwBackend, VideoDecoder, VideoInfo};
 
 use crate::egl_ctx::EglDmaBufImporter;
 
@@ -344,7 +344,7 @@ impl GpuTexture {
         let mut bound_initial = false;
 
         // Fast path: zero-copy VA-API VPP DMABUF -> EGLImageKHR -> GL_TEXTURE_2D
-        if info.hw_accel
+        if info.hw_backend == HwBackend::Vaapi
             && let Some(ref importer) = dmabuf_importer
         {
             match decoder.next_frame_dmabuf() {
@@ -440,7 +440,7 @@ impl GpuTexture {
         }
 
         let updated_info = decoder.info();
-        let hw_accel = updated_info.hw_accel;
+        let is_vaapi = updated_info.hw_backend == HwBackend::Vaapi;
         self.animated = AnimatedTexSource::Video {
             decoder,
             info: updated_info,
@@ -451,7 +451,7 @@ impl GpuTexture {
             max_video_size,
             reopen_source: Some(backing),
             dmabuf_importer,
-            dmabuf_disabled: dmabuf_disabled || !hw_accel,
+            dmabuf_disabled: dmabuf_disabled || !is_vaapi,
             current_egl_image,
             _current_dmabuf: current_dmabuf,
         };
@@ -596,7 +596,7 @@ impl GpuTexture {
 
                 // Zero-copy VA-API VPP DMABUF -> EGLImageKHR -> GL_TEXTURE_2D fast path
                 if !*dmabuf_disabled
-                    && info.hw_accel
+                    && info.hw_backend == HwBackend::Vaapi
                     && let Some(importer) = dmabuf_importer.as_ref()
                 {
                     match decoder.next_frame_dmabuf() {
@@ -654,8 +654,10 @@ impl GpuTexture {
                                 self.tex_width = 0;
                                 self.tex_height = 0;
                             }
-                            if !decoder.info().hw_accel {
-                                info.hw_accel = false;
+                            let cur_info = decoder.info();
+                            if cur_info.hw_backend != HwBackend::Vaapi {
+                                info.hw_accel = cur_info.hw_accel;
+                                info.hw_backend = cur_info.hw_backend;
                                 *dmabuf_disabled = true;
                             }
                             upload_video_rgba8_update(

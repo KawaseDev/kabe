@@ -21,6 +21,7 @@ struct WpeVideoInfoC {
     height: u32,
     fps: f64,
     hw_accel: i32,
+    hw_backend: i32,
     codec_name: [c_char; 64],
 }
 
@@ -28,9 +29,12 @@ struct WpeVideoInfoC {
 struct WpeFrameMetaC {
     width: u32,
     height: u32,
+    out_width: u32,
+    out_height: u32,
     pts_sec: f64,
     duration_sec: f64,
     is_hw_vaapi: i32,
+    hw_backend: i32,
 }
 
 #[repr(C)]
@@ -111,6 +115,37 @@ fn c_err_to_string(buf: &[c_char]) -> String {
     cstr.to_string_lossy().into_owned()
 }
 
+/// Active hardware video decoding backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwBackend {
+    /// Multithreaded software CPU decode.
+    None,
+    /// AMD / Intel VA-API decode with zero-copy VPP DMABUF export.
+    Vaapi,
+    /// NVIDIA NVDEC (`AV_HWDEVICE_TYPE_CUDA`) hardware decode.
+    Nvdec,
+}
+
+impl HwBackend {
+    fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::Vaapi,
+            2 => Self::Nvdec,
+            _ => Self::None,
+        }
+    }
+}
+
+impl std::fmt::Display for HwBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("software"),
+            Self::Vaapi => f.write_str("vaapi"),
+            Self::Nvdec => f.write_str("nvdec"),
+        }
+    }
+}
+
 /// Static stream metadata reported by a [`VideoDecoder`].
 #[derive(Debug, Clone)]
 pub struct VideoInfo {
@@ -119,6 +154,7 @@ pub struct VideoInfo {
     pub fps: f64,
     pub codec_name: String,
     pub hw_accel: bool,
+    pub hw_backend: HwBackend,
 }
 
 /// Plane layout metadata within a zero-copy [`DmaBufFrame`].
@@ -320,13 +356,14 @@ impl VideoDecoder {
         Ok(decoder)
     }
 
-    /// Return current video stream metadata (dimensions, frame rate, codec, VA-API status).
+    /// Return current video stream metadata (dimensions, frame rate, codec, hardware backend).
     pub fn info(&self) -> VideoInfo {
         let mut raw = WpeVideoInfoC {
             width: 0,
             height: 0,
             fps: 30.0,
             hw_accel: 0,
+            hw_backend: 0,
             codec_name: [0; 64],
         };
 
@@ -338,6 +375,7 @@ impl VideoDecoder {
                 fps: 30.0,
                 codec_name: "unknown".to_string(),
                 hw_accel: false,
+                hw_backend: HwBackend::None,
             };
         }
 
@@ -351,11 +389,13 @@ impl VideoDecoder {
             fps: raw.fps,
             codec_name,
             hw_accel: raw.hw_accel != 0,
+            hw_backend: HwBackend::from_raw(raw.hw_backend),
         }
     }
 
-    /// Cap the maximum hardware VA-API VPP output dimensions while preserving
-    /// aspect ratio (downscale only; never upscales). Passing `(0, 0)` disables
+    /// Cap the maximum output dimensions while preserving aspect ratio
+    /// (downscale only; never upscales). Applies to both VA-API VPP DMABUF
+    /// export and NVDEC/software RGBA conversion. Passing `(0, 0)` disables
     /// the cap and exports at native coded resolution.
     pub fn set_max_output_size(&mut self, max_w: u32, max_h: u32) {
         unsafe {
@@ -364,7 +404,8 @@ impl VideoDecoder {
     }
 
     /// Decode the next frame (looping seamlessly on EOF) and export it as a
-    /// zero-copy [`DmaBufFrame`] when VA-API is active, or CPU RGBA8 otherwise.
+    /// zero-copy [`DmaBufFrame`] when VA-API is active, or RGBA8 (hardware-decoded
+    /// via NVDEC on NVIDIA or software CPU otherwise).
     pub fn next_frame_dmabuf(&mut self) -> Result<DecodedFrame> {
         let meta = self.decode_next_raw()?;
 
@@ -380,10 +421,12 @@ impl VideoDecoder {
             }
         }
 
-        let data = self.read_current_rgba(meta.width, meta.height)?;
+        let out_w = if meta.out_width > 0 { meta.out_width } else { meta.width };
+        let out_h = if meta.out_height > 0 { meta.out_height } else { meta.height };
+        let data = self.read_current_rgba(out_w, out_h)?;
         Ok(DecodedFrame::Rgba {
-            width: meta.width,
-            height: meta.height,
+            width: out_w,
+            height: out_h,
             data,
             pts_sec: meta.pts_sec,
             duration_sec: meta.duration_sec,
@@ -391,20 +434,26 @@ impl VideoDecoder {
     }
 
     /// Decode the next frame (looping seamlessly on EOF) and convert it to
-    /// tightly-packed RGBA8 bytes. Returns `(width, height, rgba_bytes, pts_sec)`.
+    /// tightly-packed RGBA8 bytes (honoring `set_max_output_size`).
+    /// Returns `(width, height, rgba_bytes, pts_sec)`.
     pub fn next_frame_rgba(&mut self) -> Result<(u32, u32, Vec<u8>, f64)> {
         let meta = self.decode_next_raw()?;
-        let data = self.read_current_rgba(meta.width, meta.height)?;
-        Ok((meta.width, meta.height, data, meta.pts_sec))
+        let out_w = if meta.out_width > 0 { meta.out_width } else { meta.width };
+        let out_h = if meta.out_height > 0 { meta.out_height } else { meta.height };
+        let data = self.read_current_rgba(out_w, out_h)?;
+        Ok((out_w, out_h, data, meta.pts_sec))
     }
 
     fn decode_next_raw(&mut self) -> Result<WpeFrameMetaC> {
         let mut meta = WpeFrameMetaC {
             width: 0,
             height: 0,
+            out_width: 0,
+            out_height: 0,
             pts_sec: 0.0,
             duration_sec: 0.0,
             is_hw_vaapi: 0,
+            hw_backend: 0,
         };
         let mut err_buf = [0 as c_char; 256];
 

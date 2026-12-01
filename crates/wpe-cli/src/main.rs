@@ -1341,14 +1341,15 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
                 } else {
                     30.0
                 };
+                let is_vaapi = vinfo.hw_backend == wpe_video::HwBackend::Vaapi;
                 info!(
                     id = %project.id,
                     monitors = ?target_names,
                     size = %format!("{}x{}", vinfo.width, vinfo.height),
                     fps = format_args!("{:.2}", video_fps),
                     codec = %vinfo.codec_name,
-                    vaapi = vinfo.hw_accel,
-                    dmabuf = has_dmabuf && vinfo.hw_accel,
+                    hw_backend = %vinfo.hw_backend,
+                    dmabuf = has_dmabuf && is_vaapi,
                     "loaded deduplicated video wallpaper"
                 );
                 instances.push(WallpaperInstance {
@@ -1357,7 +1358,7 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
                     runtime: WallpaperRuntime::Video(VideoRuntime {
                         decoder,
                         video_fps,
-                        use_dmabuf: has_dmabuf && vinfo.hw_accel,
+                        use_dmabuf: has_dmabuf && is_vaapi,
                         dmabuf_warned: false,
                         frames_presented: 0,
                     }),

@@ -1,7 +1,7 @@
 pub mod decoder;
 pub mod gif;
 
-pub use decoder::{DecodedFrame, DmaBufFrame, DmaBufPlane, VideoDecoder, VideoInfo};
+pub use decoder::{DecodedFrame, DmaBufFrame, DmaBufPlane, HwBackend, VideoDecoder, VideoInfo};
 pub use gif::{AnimatedImage, ImageFrame};
 
 #[cfg(test)]
@@ -24,6 +24,7 @@ mod tests {
         assert_eq!(info.height, 2160);
         assert!(info.fps > 50.0, "expected ~60fps, got {}", info.fps);
         assert!(info.hw_accel, "expected VA-API hardware decode to be active");
+        assert_eq!(info.hw_backend, HwBackend::Vaapi);
 
         for i in 0..10 {
             let frame = dec
@@ -247,5 +248,29 @@ mod tests {
             img.frames[0].rgba.len(),
             (img.width as usize) * (img.height as usize) * 4
         );
+    }
+
+    #[test]
+    fn decode_software_rgba_downscale_to_720p() {
+        let path = workshop_path("2720544275/Midnight_HeavySnow.mp4");
+        if !path.exists() {
+            return;
+        }
+        let mut dec = VideoDecoder::open_file(&path, false).expect("open software decoder");
+        assert_eq!(dec.info().hw_backend, HwBackend::None);
+        assert!(!dec.info().hw_accel);
+
+        dec.set_max_output_size(1280, 720);
+        let (w, h, rgba, pts) = dec.next_frame_rgba().expect("decode downscaled RGBA");
+        assert_eq!(w, 1280);
+        assert_eq!(h, 720);
+        assert_eq!(rgba.len(), 1280 * 720 * 4);
+        assert!(pts >= 0.0);
+
+        let non_black = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        assert!(non_black > 1000, "expected non-black downscaled frame");
     }
 }

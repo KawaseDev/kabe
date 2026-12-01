@@ -176,27 +176,67 @@ const BUILTIN_PARTICLE_VERT: &str = r#"#version 450 core
 in vec3 a_Position;
 in vec4 a_TexCoordVec4;
 in vec4 a_Color;
+in vec4 a_TexCoordVec4C1;
 uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 u_Model2x2;
+uniform float g_RefractAmount;
 out vec2 v_TexCoord;
 out vec4 v_Color;
+out vec3 v_ScreenCoord;
+out vec4 v_ScreenTangents;
 void main() {
-    gl_Position = g_ModelViewProjectionMatrix * vec4(a_Position, 1.0);
+    vec4 clipPos = g_ModelViewProjectionMatrix * vec4(a_Position, 1.0);
+    gl_Position = clipPos;
     v_TexCoord = a_TexCoordVec4.xy;
     v_Color = a_Color;
+    v_ScreenCoord = clipPos.xyw;
+
+    mat2 m2 = mat2(u_Model2x2.xy, u_Model2x2.zw);
+    vec2 sRight = m2 * a_TexCoordVec4C1.xy;
+    vec2 sUp = m2 * a_TexCoordVec4C1.zw;
+    float rLen = length(sRight);
+    float uLen = length(sUp);
+    sRight = (rLen > 1e-5) ? (sRight / rLen) : vec2(1.0, 0.0);
+    sUp = (uLen > 1e-5) ? (sUp / uLen) : vec2(0.0, 1.0);
+    v_ScreenTangents = vec4(sRight.x, sUp.x, sRight.y, sUp.y) * g_RefractAmount;
 }
 "#;
 
 const BUILTIN_PARTICLE_FRAG: &str = r#"#version 450 core
 in vec2 v_TexCoord;
 in vec4 v_Color;
+in vec3 v_ScreenCoord;
+in vec4 v_ScreenTangents;
 uniform sampler2D g_Texture0;
+uniform sampler2D g_Texture1;
+uniform sampler2D g_Texture3;
 uniform float g_Overbright;
 uniform int u_TexFormat;
+uniform int u_Tex1Format;
+uniform int u_Refract;
+uniform int u_NormalMap;
+uniform vec2 u_NormalUvScale;
 uniform int u_Cutout;
 uniform float g_CutoutStart;
 uniform float g_CutoutEnd;
 uniform float g_CutoutOpacity;
 layout(location = 0) out vec4 fragColor;
+
+vec4 decompressNormalWithMask(vec4 n, int fmt) {
+    if ((fmt >= 3 && fmt <= 7) || fmt == 12) {
+        n.xw = n.wx;
+        n.xy = n.xy * 2.0 - vec2(0.965, 1.0);
+    } else if (fmt == 8 || fmt == 10) {
+        n.xy = n.gr * 2.0 - 1.0;
+        n.a = 1.0;
+    } else {
+        n.xw = n.wx;
+        n.xy = n.xy * 2.0 - 1.0;
+    }
+    n.z = sqrt(clamp(1.0 - n.x * n.x - n.y * n.y, 0.0, 1.0));
+    return n;
+}
+
 void main() {
     vec4 s = texture(g_Texture0, v_TexCoord);
     if (u_TexFormat == 8 || u_TexFormat == 10) {
@@ -205,6 +245,22 @@ void main() {
         s = vec4(1.0, 1.0, 1.0, s.r);
     }
     vec4 c = v_Color * s;
+    if (u_Refract != 0) {
+        vec2 screenRefractionOffset = vec2(0.0);
+        if (u_NormalMap != 0) {
+            vec4 normal = decompressNormalWithMask(
+                texture(g_Texture1, v_TexCoord * u_NormalUvScale),
+                u_Tex1Format
+            );
+            screenRefractionOffset = v_ScreenTangents.xy * normal.x + v_ScreenTangents.zw * normal.y;
+            screenRefractionOffset.y = -screenRefractionOffset.y;
+            screenRefractionOffset *= normal.a * v_Color.a;
+        }
+        float w = (abs(v_ScreenCoord.z) > 1e-5) ? v_ScreenCoord.z : 1.0;
+        vec2 refractTexCoord = (v_ScreenCoord.xy / w) * 0.5 + 0.5 + screenRefractionOffset;
+        refractTexCoord = clamp(refractTexCoord, vec2(0.001), vec2(0.999));
+        c.rgb *= texture(g_Texture3, refractTexCoord).rgb;
+    }
     c.rgb *= g_Overbright;
     if (u_Cutout != 0) {
         c.a = smoothstep(g_CutoutStart, g_CutoutEnd, c.a) * g_CutoutOpacity;
@@ -820,8 +876,11 @@ struct ParticleEmitterRuntime {
     system: ParticleSystem,
     blending: BlendMode,
     tex_idx: usize,
+    normal_tex_idx: Option<usize>,
     sprite_uv_rects: Vec<(f32, f32, f32, f32)>,
     overbright: f32,
+    refract: bool,
+    refract_amount: f32,
     cutout: bool,
     cutout_start: f32,
     cutout_end: f32,
@@ -838,13 +897,17 @@ struct ParticleEmitterRuntime {
 }
 
 impl ParticleEmitterRuntime {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         gl: &glow::Context,
         system: ParticleSystem,
         blending: BlendMode,
         tex_idx: usize,
+        normal_tex_idx: Option<usize>,
         sprite_uv_rects: Vec<(f32, f32, f32, f32)>,
         overbright: f32,
+        refract: bool,
+        refract_amount: f32,
         cutout: bool,
         cutout_start: f32,
         cutout_end: f32,
@@ -886,8 +949,11 @@ impl ParticleEmitterRuntime {
             system,
             blending,
             tex_idx,
+            normal_tex_idx,
             sprite_uv_rects,
             overbright,
+            refract,
+            refract_amount,
             cutout,
             cutout_start,
             cutout_end,
@@ -3632,11 +3698,26 @@ impl SceneRenderer {
 
     fn render_particle_layer(&mut self, layer_idx: usize, vp: Mat4, _audio: &AudioSpectrum) {
         let world_mat = self.layers[layer_idx].world_mat;
+        let needs_bg_snapshot = match &self.layers[layer_idx].payload {
+            LayerPayload::Particle(emitters) => emitters
+                .iter()
+                .any(|e| e.refract && e.system.active_count() > 0),
+            _ => return,
+        };
+        let bg_tex = if needs_bg_snapshot {
+            Some(self.ensure_background_snapshot())
+        } else {
+            None
+        };
+
         let LayerPayload::Particle(ref mut emitters) = self.layers[layer_idx].payload else {
             return;
         };
 
         self.builtin_particle.bind(&self.gl);
+        self.builtin_particle.set_i32(&self.gl, "g_Texture0", 0);
+        self.builtin_particle.set_i32(&self.gl, "g_Texture1", 1);
+        self.builtin_particle.set_i32(&self.gl, "g_Texture3", 3);
 
         for em in emitters.iter_mut() {
             let active = em.system.active_count();
@@ -3650,6 +3731,7 @@ impl SceneRenderer {
                 * Mat4::from_scale(em.local_scale);
             let mvp = vp * child_mat;
             let gpu_tex = self.tex_store.get(em.tex_idx);
+            let normal_gpu_tex = em.normal_tex_idx.map(|i| self.tex_store.get(i));
 
             // Compensate particle quad axes for non-uniform layer scale (e.g. 1.66 x 1.09 on
             // ultrawide snow emitters) so emitter positions span the scene while particle quads
@@ -3724,13 +3806,54 @@ impl SceneRenderer {
             unsafe {
                 self.gl.active_texture(glow::TEXTURE0);
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(gpu_tex.tex));
+                if let Some(ntex) = normal_gpu_tex {
+                    self.gl.active_texture(glow::TEXTURE1);
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(ntex.tex));
+                }
+                if em.refract
+                    && let Some(btex) = bg_tex
+                {
+                    self.gl.active_texture(glow::TEXTURE3);
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(btex));
+                }
             }
+            let c0 = child_mat.col(0);
+            let c1 = child_mat.col(1);
             self.builtin_particle
                 .set_mat4(&self.gl, "g_ModelViewProjectionMatrix", &mvp);
+            self.builtin_particle.set_vec4(
+                &self.gl,
+                "u_Model2x2",
+                Vec4::new(c0.x, c0.y, c1.x, c1.y),
+            );
             self.builtin_particle
                 .set_f32(&self.gl, "g_Overbright", em.overbright);
             self.builtin_particle
                 .set_i32(&self.gl, "u_TexFormat", gpu_tex.format as i32);
+            self.builtin_particle
+                .set_i32(&self.gl, "u_Refract", if em.refract { 1 } else { 0 });
+            self.builtin_particle
+                .set_f32(&self.gl, "g_RefractAmount", em.refract_amount);
+            if let Some(ntex) = normal_gpu_tex {
+                self.builtin_particle.set_i32(&self.gl, "u_NormalMap", 1);
+                self.builtin_particle
+                    .set_i32(&self.gl, "u_Tex1Format", ntex.format as i32);
+                let uv_scale_x = (gpu_tex.tex_width.max(1) as f32 / gpu_tex.img_width.max(1) as f32)
+                    * (ntex.img_width.max(1) as f32 / ntex.tex_width.max(1) as f32);
+                let uv_scale_y = (gpu_tex.tex_height.max(1) as f32
+                    / gpu_tex.img_height.max(1) as f32)
+                    * (ntex.img_height.max(1) as f32 / ntex.tex_height.max(1) as f32);
+                self.builtin_particle.set_vec2(
+                    &self.gl,
+                    "u_NormalUvScale",
+                    Vec2::new(uv_scale_x, uv_scale_y),
+                );
+            } else {
+                self.builtin_particle.set_i32(&self.gl, "u_NormalMap", 0);
+                self.builtin_particle.set_i32(&self.gl, "u_Tex1Format", 0);
+                self.builtin_particle
+                    .set_vec2(&self.gl, "u_NormalUvScale", Vec2::ONE);
+            }
             self.builtin_particle
                 .set_i32(&self.gl, "u_Cutout", if em.cutout { 1 } else { 0 });
             self.builtin_particle
@@ -5134,6 +5257,7 @@ fn load_particle_layer(
     build_particle_emitter_recursive(
         gl,
         resolver,
+        props,
         perf,
         tex_store,
         def,
@@ -5153,6 +5277,7 @@ fn load_particle_layer(
 fn build_particle_emitter_recursive(
     gl: &glow::Context,
     resolver: &AssetResolver,
+    props: &UserProperties,
     perf: &PerfConfig,
     tex_store: &mut TexStore,
     def: ParticleDef,
@@ -5191,28 +5316,44 @@ fn build_particle_emitter_recursive(
         .unwrap_or(tex_store.white);
     let sprite_uv_rects = tex_store.get(tex_idx).sprite_uv_rects();
 
-    let empty_props = UserProperties::default();
+    let refract = pass.combos.get("REFRACT").copied().unwrap_or(0) != 0;
+    let normal_tex_idx = if refract {
+        pass.textures
+            .get(1)
+            .and_then(|t| t.as_deref())
+            .filter(|n| !n.is_empty())
+            .and_then(|n| tex_store.load_asset(gl, resolver, None, n, prefer_vaapi))
+    } else {
+        None
+    };
+
     let overbright = pass
         .constantshadervalues
         .get("ui_editor_properties_overbright")
         .or_else(|| pass.constantshadervalues.get("overbright"))
-        .map(|dv| dv.resolve(&empty_props).as_f32())
+        .map(|dv| dv.resolve(props).as_f32())
         .unwrap_or(1.0);
+    let refract_amount = pass
+        .constantshadervalues
+        .get("ui_editor_properties_refract_amount")
+        .or_else(|| pass.constantshadervalues.get("refract_amount"))
+        .map(|dv| dv.resolve(props).as_f32())
+        .unwrap_or(0.05);
     let cutout = pass.combos.get("CUTOUT").copied().unwrap_or(0) != 0;
     let cutout_start = pass
         .constantshadervalues
         .get("ui_editor_properties_cutout_start")
-        .map(|dv| dv.resolve(&empty_props).as_f32())
+        .map(|dv| dv.resolve(props).as_f32())
         .unwrap_or(0.1);
     let cutout_end = pass
         .constantshadervalues
         .get("ui_editor_properties_cutout_end")
-        .map(|dv| dv.resolve(&empty_props).as_f32())
+        .map(|dv| dv.resolve(props).as_f32())
         .unwrap_or(0.2);
     let cutout_opacity = pass
         .constantshadervalues
         .get("ui_editor_properties_cutout_opacity")
-        .map(|dv| dv.resolve(&empty_props).as_f32())
+        .map(|dv| dv.resolve(props).as_f32())
         .unwrap_or(1.0);
 
     let children = def.children.clone();
@@ -5223,8 +5364,11 @@ fn build_particle_emitter_recursive(
         system,
         blending,
         tex_idx,
+        normal_tex_idx,
         sprite_uv_rects,
         overbright,
+        refract,
+        refract_amount,
         cutout,
         cutout_start,
         cutout_end,
@@ -5242,6 +5386,7 @@ fn build_particle_emitter_recursive(
                 build_particle_emitter_recursive(
                     gl,
                     resolver,
+                    props,
                     perf,
                     tex_store,
                     child_def,

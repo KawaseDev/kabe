@@ -220,7 +220,6 @@ fn build_sprites(
 
     let is_perspective = (sys.def.flags & PARTICLE_FLAG_PERSPECTIVE) != 0;
     let pos = &sys.pos[..n];
-    let vel = &sys.vel[..n];
     let rot = &sys.rot[..n];
     let color = &sys.color[..n];
     let alpha = &sys.alpha[..n];
@@ -273,8 +272,9 @@ fn build_sprites(
             resolve_sprite_uv(frame[i], angle, eff_sz, sprite_frames);
         let c = color[i];
         let col = [c.x, c.y, c.z, a];
-        let v = vel[i];
-        let extra = [v.x, v.y, v.z, angle];
+        let r_dir = Vec2::new(rx, ry).try_normalize().unwrap_or(Vec2::X);
+        let u_dir = Vec2::new(ux, uy).try_normalize().unwrap_or(Vec2::Y);
+        let extra = [r_dir.x, r_dir.y, u_dir.x, u_dir.y];
 
         let base = out_verts.len() as u32;
         out_verts.push(ParticleVertex {
@@ -396,7 +396,9 @@ fn build_sprite_trails(
             resolve_sprite_uv(frame[i], rot[i].z, eff_sz, sprite_frames);
         let c = color[i];
         let col = [c.x, c.y, c.z, a];
-        let extra = [v.x, v.y, v.z, trail_len];
+        let r_dir = Vec2::new(px, py).try_normalize().unwrap_or(Vec2::X);
+        let u_dir = Vec2::new(dx, dy).try_normalize().unwrap_or(Vec2::Y);
+        let extra = [r_dir.x, r_dir.y, u_dir.x, u_dir.y];
 
         let base = out_verts.len() as u32;
         out_verts.push(ParticleVertex {
@@ -514,10 +516,12 @@ fn build_rope(
             let al = lerp(sys.alpha[i1], sys.alpha[i2], local_t).clamp(0.0, 1.0);
             let col3 = sys.color[i1].lerp(sys.color[i2], local_t);
 
-            let perp = tangent_perp_2d(tangent) * (sz * 0.5);
+            let perp_dir = tangent_perp_2d(tangent);
+            let perp = perp_dir * (sz * 0.5);
+            let up_dir = tangent.truncate().try_normalize().unwrap_or(Vec2::Y);
             let v_coord = v0 + (v1 - v0) * (global_t * uv_scale);
             let col = [col3.x, col3.y, col3.z, al];
-            let extra = [tangent.x, tangent.y, tangent.z, global_t];
+            let extra = [perp_dir.x, perp_dir.y, up_dir.x, up_dir.y];
 
             out_verts.push(ParticleVertex {
                 pos: [pt.x - perp.x, pt.y - perp.y, pt.z],
@@ -677,10 +681,12 @@ fn build_rope_trails(
                     base_alpha
                 };
 
-                let perp = tangent_perp_2d(tangent) * (sz * 0.5);
+                let perp_dir = tangent_perp_2d(tangent);
+                let perp = perp_dir * (sz * 0.5);
+                let up_dir = tangent.truncate().try_normalize().unwrap_or(Vec2::Y);
                 let v_coord = v0 + (v1 - v0) * (global_t * uv_scale);
                 let col = [col3.x, col3.y, col3.z, al];
-                let extra = [tangent.x, tangent.y, tangent.z, global_t];
+                let extra = [perp_dir.x, perp_dir.y, up_dir.x, up_dir.y];
 
                 out_verts.push(ParticleVertex {
                     pos: [pt.x - perp.x, pt.y - perp.y, pt.z],

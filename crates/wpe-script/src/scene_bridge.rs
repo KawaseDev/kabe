@@ -305,6 +305,7 @@ pub struct ScriptAnimLayerState {
     pub frame_count: f32,
     pub fps: f32,
     pub playing: bool,
+    pub additive: bool,
     pub loop_mode: String,
     pub ended_triggered: bool,
 }
@@ -322,6 +323,7 @@ impl Default for ScriptAnimLayerState {
             frame_count: 30.0,
             fps: 30.0,
             playing: true,
+            additive: true,
             loop_mode: "loop".to_string(),
             ended_triggered: false,
         }
@@ -514,7 +516,7 @@ impl ScriptSceneState {
             ScriptTarget::LayerAngles(i) => self
                 .layers
                 .get(*i)
-                .map(|l| ScriptValue::Vec3(l.angles))
+                .map(|l| ScriptValue::Vec3(l.angles * (180.0 / std::f32::consts::PI)))
                 .unwrap_or(ScriptValue::Vec3(Vec3::ZERO)),
             ScriptTarget::LayerAlpha(i) => self
                 .layers
@@ -636,7 +638,7 @@ impl ScriptSceneState {
             }
             ScriptTarget::LayerAngles(i) => {
                 if let Some(l) = self.layers.get_mut(*i) {
-                    let v = val.as_vec3();
+                    let v = val.as_vec3() * (std::f32::consts::PI / 180.0);
                     if v.is_finite() && l.angles != v {
                         l.angles = v;
                         l.dirty.insert(LayerDirtyFlags::TRANSFORM);
@@ -1113,7 +1115,7 @@ fn register_host_callbacks<'js>(
                         "origin" => vec3_to_js_array(&ctx, l.origin),
                         "originalOrigin" => vec3_to_js_array(&ctx, l.original_origin),
                         "scale" => vec3_to_js_array(&ctx, l.scale),
-                        "angles" => vec3_to_js_array(&ctx, l.angles),
+                        "angles" => vec3_to_js_array(&ctx, l.angles * (180.0 / std::f32::consts::PI)),
                         "size" => vec2_to_js_array(&ctx, l.size),
                         "color" => vec3_to_js_array(&ctx, l.color),
                         "text" => Ok(rquickjs::String::from_str(ctx, &l.text)?.into_value()),
@@ -1185,7 +1187,7 @@ fn register_host_callbacks<'js>(
                             }
                         }
                         "angles" => {
-                            let v = sv.as_vec3();
+                            let v = sv.as_vec3() * (std::f32::consts::PI / 180.0);
                             if v.is_finite() {
                                 l.angles = v;
                                 l.dirty.insert(LayerDirtyFlags::TRANSFORM);

@@ -305,6 +305,10 @@ pub fn transpile(
     let mut vert_stage = hoist_and_structure_stage(&vert_clean, ShaderStage::Vertex);
     let mut frag_stage = hoist_and_structure_stage(&frag_clean, ShaderStage::Fragment);
 
+    // 5b. Reconcile cross-stage uniform type mismatches (HLSL allows vertex & fragment to
+    // declare the same uniform name with different types, e.g. `vec2` vs `float`, which GLSL forbids).
+    reconcile_stage_uniforms(&mut vert_stage, &mut frag_stage);
+
     // 6. Reconcile Vert↔Frag varying interfaces + shadow writable fragment `in`s
     let (vert_decls, frag_decls, vert_exit_stmts) =
         reconcile_varyings(&mut vert_stage, &mut frag_stage);
@@ -685,4 +689,58 @@ fn reconcile_varyings(
     }
 
     (vert_decls, frag_decls, vert_exit_stmts)
+}
+
+fn replace_ident_whole_word(src: &str, old: &str, new: &str) -> String {
+    let bytes = src.as_bytes();
+    let old_bytes = old.as_bytes();
+    let n = bytes.len();
+    let m = old_bytes.len();
+    if m == 0 || m > n {
+        return src.to_string();
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = String::with_capacity(n + 16);
+    let mut i = 0usize;
+    while i < n {
+        if i + m <= n
+            && &bytes[i..i + m] == old_bytes
+            && (i == 0 || !is_id(bytes[i - 1]))
+            && (i + m == n || !is_id(bytes[i + m]))
+        {
+            out.push_str(new);
+            i += m;
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// If vertex and fragment stages declare the same uniform name with different GLSL types
+/// (legal in DirectX/HLSL, illegal in OpenGL GLSL linking), rename the fragment copy so
+/// linking succeeds cleanly.
+fn reconcile_stage_uniforms(vert: &mut ParsedStage, frag: &mut ParsedStage) {
+    let mut vert_types: AHashMap<String, (String, String)> = AHashMap::new();
+    for u in &vert.uniforms {
+        vert_types.insert(u.name.clone(), (u.glsl_type.clone(), u.array_suffix.clone()));
+    }
+    for fu in &mut frag.uniforms {
+        if let Some((vt, va)) = vert_types.get(&fu.name) {
+            if vt != &fu.glsl_type || va != &fu.array_suffix {
+                let old_name = fu.name.clone();
+                let new_name = format!("_wpe_f_{old_name}");
+                frag.body = replace_ident_whole_word(&frag.body, &old_name, &new_name);
+                for dir in &mut frag.directives {
+                    *dir = replace_ident_whole_word(dir, &old_name, &new_name);
+                }
+                for stmt in &mut frag.main_init_stmts {
+                    *stmt = replace_ident_whole_word(stmt, &old_name, &new_name);
+                }
+                fu.name = new_name;
+            }
+        }
+    }
 }

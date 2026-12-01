@@ -247,12 +247,27 @@ fn build_sprites(
             }
         }
 
-        let angle = rot[i].z;
-        let (sin_a, cos_a) = angle.sin_cos();
-        let rx = cos_a * half * comp_x;
-        let ry = sin_a * half * comp_y;
-        let ux = -sin_a * half * comp_x;
-        let uy = cos_a * half * comp_y;
+        let r = rot[i];
+        let angle = r.z;
+        let (rx, ry, ux, uy) = if r.x.abs() > 1e-4 || r.y.abs() > 1e-4 {
+            let q = glam::Quat::from_euler(glam::EulerRot::ZYX, r.z, r.y, r.x);
+            let right3 = q * Vec3::X;
+            let up3 = q * Vec3::Y;
+            (
+                right3.x * half * comp_x,
+                right3.y * half * comp_y,
+                up3.x * half * comp_x,
+                up3.y * half * comp_y,
+            )
+        } else {
+            let (sin_a, cos_a) = angle.sin_cos();
+            (
+                cos_a * half * comp_x,
+                sin_a * half * comp_y,
+                -sin_a * half * comp_x,
+                cos_a * half * comp_y,
+            )
+        };
 
         let (u0, v0, u1, v1, uv_z, uv_w) =
             resolve_sprite_uv(frame[i], angle, eff_sz, sprite_frames);

@@ -5,6 +5,7 @@ pub const VFLAG_POS: u32 = 0x0000_0001;
 pub const VFLAG_NORMAL: u32 = 0x0000_0002;
 pub const VFLAG_TANGENT: u32 = 0x0000_0004;
 pub const VFLAG_UV: u32 = 0x0000_0008;
+pub const VFLAG_POS_VEC4: u32 = 0x0001_0000;
 pub const VFLAG_BLEND_INDICES: u32 = 0x0080_0000;
 pub const VFLAG_BLEND_WEIGHTS: u32 = 0x0100_0000;
 
@@ -361,7 +362,9 @@ fn find_first_chunk(buf: &[u8], start: usize) -> Option<usize> {
 
 fn vertex_stride(vflags: u32) -> usize {
     let mut stride = 0usize;
-    if (vflags & VFLAG_POS) != 0 {
+    if (vflags & VFLAG_POS_VEC4) != 0 {
+        stride += 16;
+    } else if (vflags & VFLAG_POS) != 0 {
         stride += 12;
     }
     if (vflags & VFLAG_NORMAL) != 0 {
@@ -388,8 +391,10 @@ impl MdlFile {
         let mut r = MdlReader::new(bytes, 0);
         let magic = r.read_bytes(9)?;
         let version = match magic {
+            b"MDLV0013\0" => 13u32,
             b"MDLV0016\0" => 16u32,
             b"MDLV0017\0" => 17u32,
+            b"MDLV0019\0" => 19u32,
             b"MDLV0021\0" => 21u32,
             b"MDLV0023\0" => 23u32,
             other => bail!(
@@ -403,12 +408,16 @@ impl MdlFile {
         let _unk2 = r.read_u32()?;
         let material_path = r.read_cstring()?;
 
-        // Reserved fields: MDLV0016 = 4 bytes (1 u32); MDLV0017/0021/0023 = 28 bytes (7 u32).
-        let reserved_bytes = if version == 16 { 4 } else { 28 };
+        // Reserved fields: MDLV0013/0016 = 4 bytes (1 u32); MDLV0017/0021/0023 = 28 bytes (7 u32).
+        let reserved_bytes = if version <= 16 { 4 } else { 28 };
         let _ = r.read_bytes(reserved_bytes)?;
 
-        // Vertex buffer
-        let vertex_flags = r.read_u32()?;
+        // Vertex buffer: MDLV0013 uses fixed 52-byte skinned vertices (no explicit vertex_flags field).
+        let vertex_flags = if version == 13 {
+            VFLAG_POS | VFLAG_BLEND_INDICES | VFLAG_BLEND_WEIGHTS | VFLAG_UV
+        } else {
+            r.read_u32()?
+        };
         let vertex_byte_len = r.read_u32()? as usize;
         let stride = vertex_stride(vertex_flags);
         if stride == 0 {
@@ -425,7 +434,9 @@ impl MdlFile {
         let mut vertices = Vec::with_capacity(vertex_count);
         for _ in 0..vertex_count {
             let mut v = PuppetVertex::default();
-            if (vertex_flags & VFLAG_POS) != 0 {
+            if (vertex_flags & VFLAG_POS_VEC4) != 0 {
+                v.pos = vr.read_vec4()?.truncate();
+            } else if (vertex_flags & VFLAG_POS) != 0 {
                 v.pos = vr.read_vec3()?;
             }
             if (vertex_flags & VFLAG_NORMAL) != 0 {
@@ -524,11 +535,23 @@ impl MdlFile {
         self.clips.iter().find(|c| c.id == id as u32)
     }
 
-    /// Evaluate world-space bone matrices for the given animation layers `(clip_id, rate, blend, time_offset)` at `time`.
-    /// Uses additive TRS delta blending over the bind pose so single and multi-layer puppet animations compose cleanly.
+    /// Evaluate world-space bone matrices for animation layers `(clip_id, rate, blend, time_offset)` at `time` (additive).
     pub fn evaluate_bone_worlds(
         &self,
         layers: &[(i32, f32, f32, f32)],
+        time: f32,
+    ) -> Vec<Mat4> {
+        let layered: Vec<(i32, f32, f32, f32, bool)> = layers
+            .iter()
+            .map(|&(id, rate, blend, off)| (id, rate, blend, off, true))
+            .collect();
+        self.evaluate_bone_worlds_layered(&layered, time)
+    }
+
+    /// Evaluate world-space bone matrices for animation layers `(clip_id, rate, blend, time_offset, additive)` at `time`.
+    pub fn evaluate_bone_worlds_layered(
+        &self,
+        layers: &[(i32, f32, f32, f32, bool)],
         time: f32,
     ) -> Vec<Mat4> {
         let n = self.bones.len();
@@ -538,7 +561,7 @@ impl MdlFile {
 
         let mut trs: Vec<BoneTrs> = self.bones.iter().map(|b| b.bind_trs).collect();
 
-        for &(clip_id, rate, blend, time_offset) in layers {
+        for &(clip_id, rate, blend, time_offset, additive) in layers {
             if blend.abs() < 1e-6 {
                 continue;
             }
@@ -550,12 +573,16 @@ impl MdlFile {
                 let Some(sampled) = clip.sample_bone(b_idx, local_time) else {
                     continue;
                 };
-                let bind = bone.bind_trs;
-                trs[b_idx].pos += (sampled.pos - bind.pos) * blend;
-                trs[b_idx].rot.x += shortest_angle_delta(bind.rot.x, sampled.rot.x) * blend;
-                trs[b_idx].rot.y += shortest_angle_delta(bind.rot.y, sampled.rot.y) * blend;
-                trs[b_idx].rot.z += shortest_angle_delta(bind.rot.z, sampled.rot.z) * blend;
-                trs[b_idx].scale += (sampled.scale - bind.scale) * blend;
+                if additive {
+                    let bind = bone.bind_trs;
+                    trs[b_idx].pos += (sampled.pos - bind.pos) * blend;
+                    trs[b_idx].rot.x += shortest_angle_delta(bind.rot.x, sampled.rot.x) * blend;
+                    trs[b_idx].rot.y += shortest_angle_delta(bind.rot.y, sampled.rot.y) * blend;
+                    trs[b_idx].rot.z += shortest_angle_delta(bind.rot.z, sampled.rot.z) * blend;
+                    trs[b_idx].scale += (sampled.scale - bind.scale) * blend;
+                } else {
+                    trs[b_idx] = BoneTrs::lerp(trs[b_idx], sampled, blend.clamp(0.0, 1.0));
+                }
             }
         }
 
@@ -769,9 +796,48 @@ fn parse_mdla(chunk: &[u8], ver: u32) -> Result<Vec<PuppetClip>> {
                             }
                         }
                     }
-                    // Fixed 30-byte per-animation reserved trailer in MDLA0006
-                    let skip = 30usize.min(chunk.len().saturating_sub(r.pos));
-                    r.pos += skip;
+                    // MDLA0006 trailing sections (totals 30 bytes when both optional flags are 0):
+                    // 1) has_morph (u8): if 1, u32 count followed by (u32 id, u32 kind, u32 len, [u8; len])
+                    if r.pos < chunk.len() {
+                        let has_morph = r.read_u8()?;
+                        if has_morph == 1 && r.pos + 4 <= chunk.len() {
+                            let morph_cnt = r.read_u32()? as usize;
+                            for _ in 0..morph_cnt {
+                                if r.pos + 12 > chunk.len() {
+                                    break;
+                                }
+                                let _mid = r.read_u32()?;
+                                let _mkind = r.read_u32()?;
+                                let mlen = r.read_u32()? as usize;
+                                let skip = mlen.min(chunk.len().saturating_sub(r.pos));
+                                r.pos += skip;
+                            }
+                        }
+                    }
+                    // 2) 24-byte reserved header
+                    r.pos += 24usize.min(chunk.len().saturating_sub(r.pos));
+                    // 3) has_extra_tracks (u8): if 1, per-bone f32 tracks of length kf_count * 4
+                    if r.pos < chunk.len() {
+                        let has_extra = r.read_u8()?;
+                        if has_extra == 1 {
+                            let expected_extra_bytes = kf_count
+                                .checked_mul(4)
+                                .context("MDLA extra track size overflow")?;
+                            while r.pos + 8 <= chunk.len() {
+                                let saved = r.pos;
+                                let tflags = r.read_u32()?;
+                                let tlen = r.read_u32()? as usize;
+                                if tflags == 0 && tlen == expected_extra_bytes {
+                                    r.pos += tlen.min(chunk.len().saturating_sub(r.pos));
+                                } else {
+                                    r.pos = saved;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // 4) 4-byte trailing u32
+                    r.pos += 4usize.min(chunk.len().saturating_sub(r.pos));
                 }
             }
             _ => {}

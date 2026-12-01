@@ -1234,6 +1234,7 @@ impl SceneRenderer {
                                 frame_count,
                                 fps,
                                 playing: true,
+                                additive: al.additive,
                                 loop_mode,
                                 ended_triggered: false,
                             });
@@ -2133,6 +2134,27 @@ impl SceneRenderer {
                             img_rt.brightness_default = img.brightness.resolve_at(props, t);
                         }
                     }
+                    for (ei, eff) in img.effects.iter().enumerate() {
+                        let Some(seff) = sl.effects.get_mut(ei) else {
+                            continue;
+                        };
+                        for pass in &eff.passes {
+                            for (uname, dval) in &pass.constant_shader_values {
+                                if dval.has_animation() && !dval.is_scripted() {
+                                    let resolved = dval.resolve_at(props, t);
+                                    let sv = match resolved {
+                                        ShaderValue::Float(f) => ScriptValue::Float(f),
+                                        ShaderValue::Int(i) => ScriptValue::Float(i as f32),
+                                        ShaderValue::Vec2(v) => ScriptValue::Vec2(v),
+                                        ShaderValue::Vec3(v) => ScriptValue::Vec3(v),
+                                        ShaderValue::Vec4(v) => ScriptValue::Vec4(v),
+                                    };
+                                    seff.uniforms.insert(uname.clone(), sv);
+                                    sl.dirty.insert(wpe_script::LayerDirtyFlags::EFFECTS);
+                                }
+                            }
+                        }
+                    }
                 }
                 ObjectKind::Text(tobj) => {
                     if tobj.alpha.has_animation() && !tobj.alpha.is_scripted() {
@@ -2153,6 +2175,27 @@ impl SceneRenderer {
                             self.layers.get_mut(idx).map(|l| &mut l.payload)
                         {
                             text_rt.pointsize_default = tobj.pointsize.resolve_at(props, t);
+                        }
+                    }
+                    for (ei, eff) in tobj.effects.iter().enumerate() {
+                        let Some(seff) = sl.effects.get_mut(ei) else {
+                            continue;
+                        };
+                        for pass in &eff.passes {
+                            for (uname, dval) in &pass.constant_shader_values {
+                                if dval.has_animation() && !dval.is_scripted() {
+                                    let resolved = dval.resolve_at(props, t);
+                                    let sv = match resolved {
+                                        ShaderValue::Float(f) => ScriptValue::Float(f),
+                                        ShaderValue::Int(i) => ScriptValue::Float(i as f32),
+                                        ShaderValue::Vec2(v) => ScriptValue::Vec2(v),
+                                        ShaderValue::Vec3(v) => ScriptValue::Vec3(v),
+                                        ShaderValue::Vec4(v) => ScriptValue::Vec4(v),
+                                    };
+                                    seff.uniforms.insert(uname.clone(), sv);
+                                    sl.dirty.insert(wpe_script::LayerDirtyFlags::EFFECTS);
+                                }
+                            }
                         }
                     }
                 }
@@ -2244,7 +2287,7 @@ impl SceneRenderer {
                     // Evaluate puppet bones from live ScriptAnimLayerState
                     if let Some(ref puppet) = img_rt.puppet {
                         if !puppet.mdl.bones.is_empty() {
-                            let eval_layers: Vec<(i32, f32, f32, f32)> = {
+                            let eval_layers: Vec<(i32, f32, f32, f32, bool)> = {
                                 let st = self.script_engine.state();
                                 st.layers
                                     .get(idx)
@@ -2258,13 +2301,20 @@ impl SceneRenderer {
                                                 } else {
                                                     0.0
                                                 };
-                                                (a.animation_id as i32, 0.0, a.blend, t_off)
+                                                (
+                                                    a.animation_id as i32,
+                                                    0.0,
+                                                    a.blend,
+                                                    t_off,
+                                                    a.additive,
+                                                )
                                             })
                                             .collect()
                                     })
                                     .unwrap_or_default()
                             };
-                            let bone_worlds = puppet.mdl.evaluate_bone_worlds(&eval_layers, 0.0);
+                            let bone_worlds =
+                                puppet.mdl.evaluate_bone_worlds_layered(&eval_layers, 0.0);
                             if let Some(sl) = self.script_engine.state_mut().layers.get_mut(idx) {
                                 sl.bone_world_matrices = bone_worlds;
                             }
@@ -3450,6 +3500,10 @@ impl SceneRenderer {
                     &effect_tex_proj_inv,
                 );
                 prog.set_f32(&self.gl, "g_TextureReductionScale", 1.0);
+                let tw = target_fbo.width.max(1) as f32;
+                let th = target_fbo.height.max(1) as f32;
+                prog.set_vec2(&self.gl, "g_TexelSize", Vec2::new(1.0 / tw, 1.0 / th));
+                prog.set_vec2(&self.gl, "g_TexelSizeHalf", Vec2::new(0.5 / tw, 0.5 / th));
                 prog.set_f32(&self.gl, "g_Time", self.runtime_sec);
                 prog.set_f32(&self.gl, "g_Frametime", self.last_dt);
                 prog.set_f32(&self.gl, "g_Daytime", self.script_engine.state().time_of_day);
@@ -3603,7 +3657,21 @@ impl SceneRenderer {
             let sx = child_mat.col(0).truncate().length().max(1e-4);
             let sy = child_mat.col(1).truncate().length().max(1e-4);
             let s_uni = sx.min(sy);
-            let tex_ratio = (gpu_tex.img_height.max(1) as f32) / (gpu_tex.img_width.max(1) as f32);
+            // For spritesheet particle textures (e.g. 5-frame horizontal `rosepetals.tex`
+            // 512x128 with 102x128 frames), use the single-frame aspect ratio instead of the
+            // full spritesheet strip ratio so petals/leaves are never squished flat!
+            let tex_ratio = if !em.sprite_uv_rects.is_empty() {
+                if gpu_tex.gif_width > 0 && gpu_tex.gif_height > 0 {
+                    (gpu_tex.gif_height as f32) / (gpu_tex.gif_width as f32)
+                } else {
+                    let (u0, v0, u1, v1) = em.sprite_uv_rects[0];
+                    let fw = ((u1 - u0).abs() * (gpu_tex.tex_width.max(1) as f32)).max(1.0);
+                    let fh = ((v1 - v0).abs() * (gpu_tex.tex_height.max(1) as f32)).max(1.0);
+                    fh / fw
+                }
+            } else {
+                (gpu_tex.img_height.max(1) as f32) / (gpu_tex.img_width.max(1) as f32)
+            };
             let quad_comp = Vec2::new(s_uni / sx, (s_uni / sy) * tex_ratio);
 
             let frames_opt = if em.sprite_uv_rects.is_empty() {

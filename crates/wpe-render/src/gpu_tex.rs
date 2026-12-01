@@ -141,13 +141,14 @@ impl GpuTexture {
                 })
             }
             TexPayload::Raw { format, mipmaps } => {
-                let (tex, mip0_w, mip0_h) = upload_raw_mipmaps(gl, *format, mipmaps, tex_file.flags)?;
-                let tex_w = if tex_file.tex_width > 0 {
+                let (mut tex, mip0_w, mip0_h) =
+                    upload_raw_mipmaps(gl, *format, mipmaps, tex_file.flags)?;
+                let mut tex_w = if tex_file.tex_width > 0 {
                     tex_file.tex_width
                 } else {
                     mip0_w
                 };
-                let tex_h = if tex_file.tex_height > 0 {
+                let mut tex_h = if tex_file.tex_height > 0 {
                     tex_file.tex_height
                 } else {
                     mip0_h
@@ -162,6 +163,38 @@ impl GpuTexture {
                 } else {
                     mip0_h
                 };
+
+                // Wallpaper Engine pads non-POT / non-block-aligned DXT textures to larger
+                // `tex_w x tex_h` while storing the logical artwork in the top-left `img_w x img_h`
+                // and authoring quad/puppet UVs in `[0..1]` of `img_w x img_h`. Crop padded
+                // non-spritesheet textures on the GPU once at load so every shader, puppet,
+                // mask, and repeating texture samples exact unshifted artwork pixels!
+                if tex_file.sprite_frames.is_empty()
+                    && img_w > 0
+                    && img_h > 0
+                    && img_w <= mip0_w
+                    && img_h <= mip0_h
+                    && (img_w < mip0_w || img_h < mip0_h)
+                {
+                    if let Ok(cropped) = crop_padded_texture_gpu(
+                        gl,
+                        tex,
+                        mip0_w,
+                        mip0_h,
+                        img_w,
+                        img_h,
+                        *format,
+                        tex_file.flags,
+                    ) {
+                        unsafe {
+                            gl.delete_texture(tex);
+                        }
+                        tex = cropped;
+                        tex_w = img_w;
+                        tex_h = img_h;
+                    }
+                }
+
                 Ok(Self {
                     tex,
                     tex_width: tex_w,
@@ -1156,5 +1189,158 @@ fn upload_raw_mipmaps(
         gl.bind_texture(glow::TEXTURE_2D, None);
 
         Ok((tex, mip0_w, mip0_h))
+    }
+}
+
+/// GPU-crop a padded `src_w x src_h` texture (e.g. DXT5 padded to 64px multiples) down to its
+/// logical top-left `img_w x img_h` artwork region in a single fullscreen-triangle pass.
+#[allow(clippy::too_many_arguments)]
+fn crop_padded_texture_gpu(
+    gl: &glow::Context,
+    src_tex: glow::Texture,
+    src_w: u32,
+    src_h: u32,
+    img_w: u32,
+    img_h: u32,
+    format: TexFormat,
+    flags: TexFlags,
+) -> Result<glow::Texture> {
+    const VERT: &str = r#"#version 450 core
+uniform vec2 u_UvScale;
+out vec2 v_Uv;
+void main() {
+    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    gl_Position = vec4(p, 0.0, 1.0);
+    v_Uv = (p * 0.5 + 0.5) * u_UvScale;
+}
+"#;
+    const FRAG: &str = r#"#version 450 core
+uniform sampler2D u_Src;
+in vec2 v_Uv;
+out vec4 o_Color;
+void main() {
+    o_Color = textureLod(u_Src, v_Uv, 0.0);
+}
+"#;
+
+    let (internal, px_fmt, px_type) = match format {
+        TexFormat::R8 => (glow::R8 as i32, glow::RED, glow::UNSIGNED_BYTE),
+        TexFormat::Rg88 => (glow::RG8 as i32, glow::RG, glow::UNSIGNED_BYTE),
+        TexFormat::R16f => (glow::R16F as i32, glow::RED, glow::HALF_FLOAT),
+        TexFormat::Rg16f => (glow::RG16F as i32, glow::RG, glow::HALF_FLOAT),
+        TexFormat::Rgba16f | TexFormat::Rgb16f => {
+            (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT)
+        }
+        _ => (glow::RGBA8 as i32, glow::RGBA, glow::UNSIGNED_BYTE),
+    };
+
+    unsafe {
+        let dst_tex = gl
+            .create_texture()
+            .map_err(|e| anyhow!("crop create_texture failed: {e}"))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(dst_tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            internal,
+            img_w as i32,
+            img_h as i32,
+            0,
+            px_fmt,
+            px_type,
+            glow::PixelUnpackData::Slice(None),
+        );
+
+        let fbo = gl
+            .create_framebuffer()
+            .map_err(|e| anyhow!("crop create_framebuffer failed: {e}"))?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(dst_tex),
+            0,
+        );
+        if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(dst_tex);
+            bail!("crop framebuffer incomplete");
+        }
+
+        let prog = gl
+            .create_program()
+            .map_err(|e| anyhow!("crop create_program failed: {e}"))?;
+        let vs = gl.create_shader(glow::VERTEX_SHADER).map_err(|e| anyhow!("{e}"))?;
+        let fs = gl.create_shader(glow::FRAGMENT_SHADER).map_err(|e| anyhow!("{e}"))?;
+        gl.shader_source(vs, VERT);
+        gl.compile_shader(vs);
+        gl.shader_source(fs, FRAG);
+        gl.compile_shader(fs);
+        gl.attach_shader(prog, vs);
+        gl.attach_shader(prog, fs);
+        gl.link_program(prog);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+
+        if !gl.get_program_link_status(prog) {
+            gl.delete_program(prog);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(dst_tex);
+            bail!("crop shader link failed");
+        }
+
+        let vao = gl
+            .create_vertex_array()
+            .map_err(|e| anyhow!("crop create_vertex_array failed: {e}"))?;
+
+        gl.viewport(0, 0, img_w as i32, img_h as i32);
+        gl.disable(glow::BLEND);
+        gl.disable(glow::DEPTH_TEST);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::CULL_FACE);
+
+        gl.use_program(Some(prog));
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(src_tex));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+
+        if let Some(loc) = gl.get_uniform_location(prog, "u_Src") {
+            gl.uniform_1_i32(Some(&loc), 0);
+        }
+        if let Some(loc) = gl.get_uniform_location(prog, "u_UvScale") {
+            gl.uniform_2_f32(
+                Some(&loc),
+                (img_w as f32) / (src_w.max(1) as f32),
+                (img_h as f32) / (src_h.max(1) as f32),
+            );
+        }
+
+        gl.bind_vertex_array(Some(vao));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        gl.bind_vertex_array(None);
+        gl.use_program(None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+
+        gl.delete_vertex_array(vao);
+        gl.delete_program(prog);
+        gl.delete_framebuffer(fbo);
+
+        gl.bind_texture(glow::TEXTURE_2D, Some(dst_tex));
+        let gen_mips = !flags.contains(TexFlags::NO_INTERPOLATION) && (img_w > 1 || img_h > 1);
+        if gen_mips {
+            gl.generate_mipmap(glow::TEXTURE_2D);
+        } else {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+        }
+        apply_sampler_params(gl, flags, gen_mips);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+
+        Ok(dst_tex)
     }
 }

@@ -254,7 +254,12 @@ static int try_init_vaapi_device(WpeVideoCtx *ctx, int allow_nvidia_vaapi) {
     candidates[count++] = "/dev/dri/renderD129";
     candidates[count++] = NULL;
 
+    int prev_log = av_log_get_level();
+    av_log_set_level(AV_LOG_QUIET);
     for (int i = 0; i < count; i++) {
+        if (candidates[i] != NULL && access(candidates[i], R_OK) != 0) {
+            continue;
+        }
         int ret = av_hwdevice_ctx_create(&ctx->hw_device_ctx,
                                          AV_HWDEVICE_TYPE_VAAPI,
                                          candidates[i],
@@ -274,9 +279,11 @@ static int try_init_vaapi_device(WpeVideoCtx *ctx, int allow_nvidia_vaapi) {
                     }
                 }
             }
+            av_log_set_level(prev_log);
             return 0;
         }
     }
+    av_log_set_level(prev_log);
     return -1;
 }
 

@@ -316,7 +316,6 @@ fn cmd_headless_render(
         WallpaperKind::Video => {
             let video_path = resolve_video_path(&project)?;
             let mut dec = VideoDecoder::open_file(&video_path, true)?;
-            let vinfo = dec.info();
 
             let mut last_frame: Option<(u32, u32, Vec<u8>, f64)> = None;
             for _ in 0..frames {
@@ -327,15 +326,16 @@ fn cmd_headless_render(
             let metrics = analyze_rgba(&rgba);
             save_rgba_png(out_path, w, h, rgba)?;
 
+            let final_info = dec.info();
             println!(
-                "Rendered video {} ({}) -> {} | {}x{} codec={} vaapi={} frames={} pts={:.3}s brightness={:.1} non_black={:.1}%",
+                "Rendered video {} ({}) -> {} | {}x{} codec={} hw={} frames={} pts={:.3}s brightness={:.1} non_black={:.1}%",
                 project.id,
                 project.title,
                 out_path.display(),
                 w,
                 h,
-                vinfo.codec_name,
-                vinfo.hw_accel,
+                final_info.codec_name,
+                final_info.hw_backend,
                 frames,
                 pts_sec,
                 metrics.mean_brightness,

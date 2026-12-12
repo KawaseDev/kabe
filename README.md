@@ -1,8 +1,10 @@
 <div align="center">
 
+![kabe banner](assets/social-preview.png)
+
 # kabe `壁`
 
-**Wayland & macOS native Wallpaper Engine renderer written in Rust**
+**Native Wallpaper Engine renderer in Rust for Linux (Wayland) and macOS**
 
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Wayland](https://img.shields.io/badge/Wayland-wlr--layer--shell-FFBC00?style=flat-square&logo=wayland&logoColor=black)](https://wayland.freedesktop.org/)
@@ -10,17 +12,17 @@
 [![OpenGL](https://img.shields.io/badge/OpenGL-4.6%20%2F%204.1%20Core-5586A4?style=flat-square&logo=opengl&logoColor=white)](https://www.opengl.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 
-*Drop-in CLI compatibility with `linux-wallpaperengine`. Zero-GL hardware video on both Linux (VA-API DMABUF) and macOS (AVFoundation Media Engine), full SceneScript/puppet support, battery-aware power management, and a ~6-7 MB single binary.*
+*Drop-in CLI compatibility with `linux-wallpaperengine`. Zero-GL hardware video on both Linux (VA-API DMABUF) and macOS (AVFoundation Media Engine), full SceneScript/puppet support, automatic MacBook battery management, and a ~6–7 MB single binary.*
 
 </div>
 
 ---
 
-`kabe` renders Steam Wallpaper Engine scenes, videos, and presets directly onto Wayland compositors (`zwlr_layer_shell_v1`). Inspired by [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine), it is a from-scratch Rust implementation focused on low GPU load, accurate scene rendering, and drop-in compatibility with existing `linux-wallpaperengine` scripts and frontends.
+`kabe` renders Steam Wallpaper Engine scenes, videos, presets, and standalone video files directly onto **Wayland** compositors (`zwlr_layer_shell_v1`) and **macOS** desktops (native AppKit desktop windows behind Finder icons). Inspired by [linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine), it is a from-scratch Rust implementation focused on minimal GPU/battery load, accurate scene rendering, and drop-in compatibility with existing `linux-wallpaperengine` scripts and frontends.
 
 ## Why kabe
 
-Most Wallpaper Engine ports on Linux decode video through CPU pipelines, spin up a full OpenGL context even for plain MP4 files, or re-render identical scenes once per monitor. `kabe` takes a different path:
+Most Wallpaper Engine ports decode video through CPU pipelines, spin up a full OpenGL context even for plain MP4 files, re-render identical scenes once per monitor, or drain laptop batteries in the background. `kabe` takes a different path:
 
 ```text
 Video wallpapers (no OpenGL context):
@@ -82,20 +84,32 @@ Shader transpilation compiles 521/521 tested shader pairs (402 Workshop + 119 bu
 
 ## Installation
 
-### Dependencies
+### macOS (Apple Silicon — Quick Install)
 
-`kabe` links dynamically against FFmpeg, libva, OpenGL/EGL, Wayland, and FreeType2 (`libpulse-simple` is loaded dynamically at runtime for audio reactivity).
+No Homebrew packages or external dependencies required — installs a standalone 5.7 MB binary using only built-in Apple frameworks (`AppKit`, `AVFoundation`, `VideoToolbox`, `IOSurface`, `OpenGL`, `IOKit`):
 
-**macOS (Apple Silicon & Intel, zero Homebrew dependencies required):**
 ```bash
-# Requires only Xcode Command Line Tools (`xcode-select --install`) and Rust
-cargo build --release -p wpe-cli
-install -m755 target/release/kabe ~/.local/bin/kabe
-
-# List connected displays and run a wallpaper or standalone MP4/MOV
-kabe --list-displays
-kabe --bg /path/to/wallpaper_or_video.mp4
+curl -fsSL https://github.com/KawaseDev/kabe/releases/download/v0.2.0/kabe-v0.2.0-aarch64-apple-darwin.tar.gz \
+  | tar -xz -C /tmp \
+  && mkdir -p ~/.local/bin \
+  && install -m755 /tmp/kabe-v0.2.0-aarch64-apple-darwin/kabe ~/.local/bin/kabe \
+  && xattr -d com.apple.quarantine ~/.local/bin/kabe 2>/dev/null || true
 ```
+
+Or build from source on **Apple Silicon & Intel macOS** (requires only `xcode-select --install` and Rust):
+
+```bash
+git clone https://github.com/KawaseDev/kabe.git
+cd kabe
+cargo build --release -p wpe-cli
+mkdir -p ~/.local/bin && install -m755 target/release/kabe ~/.local/bin/kabe
+```
+
+> Make sure `~/.local/bin` is in your `$PATH` (or install to `/usr/local/bin/kabe`).
+
+### Linux Dependencies
+
+On Linux, `kabe` links dynamically against FFmpeg, libva, OpenGL/EGL, Wayland, and FreeType2 (`libpulse-simple` is loaded dynamically at runtime for audio reactivity).
 
 **Arch Linux / Artix:**
 ```bash
@@ -146,9 +160,39 @@ install -Dm755 target/release/kabe ~/.local/bin/kabe
 
 ## Usage
 
-`kabe` accepts the same CLI flags as `linux-wallpaperengine`, so existing scripts and wallpaper managers work with a binary swap.
+`kabe` runs natively on both **macOS** and **Linux (Wayland)** with drop-in compatibility for `linux-wallpaperengine` CLI flags.
 
-### Basic Examples
+### macOS Examples
+
+```bash
+# List connected displays (names, IDs, resolutions, refresh rates)
+kabe --list-displays
+
+# Play a standalone MP4/MOV video wallpaper on all displays (zero OpenGL, Media Engine only)
+kabe --bg ~/Movies/wallpaper.mp4 --silent
+
+# Play a Wallpaper Engine Workshop folder or Steam Workshop ID on a specific display
+kabe --screen-root "Built-in Retina Display" --bg /path/to/wallpaper --stats 5
+
+# Multi-monitor setup (same wallpaper shares one render pass / one hardware video stream)
+kabe --silent \
+  --screen-root main --bg 2405325321 \
+  --screen-root display-1 --bg 2405325321
+
+# Extra battery saving on MacBooks (cap battery FPS to 24 and pause in Low Power Mode)
+kabe --bg /path/to/wallpaper --battery-fps 24 --pause-on-low-power
+```
+
+### macOS Battery & Power Management
+
+Out of the box on macOS, `kabe` automatically adapts to save MacBook battery with zero configuration:
+- **On Battery (IOKit):** Caps scene FPS to `30` (configurable via `--battery-fps`) and effect FBO scale to `0.75x`.
+- **Low Power Mode:** Drops to `15` FPS and `0.50x` effect scale (or pauses completely with `--pause-on-low-power`).
+- **Thermal Pressure:** Throttles under `Serious` thermal state and pauses under `Critical`.
+- **Occlusion, Sleep & Lock:** Pauses rendering and halts `AVPlayer` whenever a fullscreen/maximized app covers a display, the display sleeps, the system sleeps, or the screen locks (and sets `preventsDisplaySleepDuringVideoPlayback = NO`).
+- **Apple Silicon Efficiency Cores:** Schedules wallpaper work at `QOS_CLASS_UTILITY` so P-cores stay asleep.
+
+### Linux (Wayland) Examples
 
 ```bash
 # Run a Steam Workshop wallpaper by ID on a single monitor
@@ -173,8 +217,8 @@ kabe --list-properties 2405325321
 
 | Flag | Description |
 | :--- | :--- |
-| `--screen-root <OUTPUT>` | Target Wayland output name (e.g. `DP-2`, `HDMI-A-2`). Repeat for multiple monitors. |
-| `--bg <ID\|PATH>` | Steam Workshop ID or path to a wallpaper directory. |
+| `--screen-root <OUTPUT>` | Target display name/ID (e.g. `DP-2` on Wayland; `"Built-in Retina Display"`, `main`, `display-0`, or display ID on macOS). Repeat for multiple monitors. |
+| `--bg <ID\|PATH\|VIDEO>` | Steam Workshop ID, wallpaper directory, or standalone video file (`.mp4`/`.mov`/`.m4v`/`.webm`). |
 | `--scaling <MODE>` | `fill` (default), `fit`, `stretch`, or `default`. |
 | `--clamp <MODE>` | `clamp` (default), `border`, or `repeat`. |
 | `--fps <N>` / `-f <N>` | Target frame rate cap (default: `60`). |
@@ -197,9 +241,9 @@ kabe --list-properties 2405325321
 | `--max-render-height <PX>` | Cap internal render height (default: `1440`, also clamps to monitor height). |
 | `--effect-scale <0.25..1.0>` | Scale factor for effect scratch framebuffers (default: `1.0`). |
 | `--no-static-cache` | Disable static layer baking. |
-| `--layer <LAYER>` | Wayland layer-shell layer: `background` (default), `top`, or `overlay`. |
-| `--stats <SEC>` | Log live FPS, frame time, and GPU stats every `SEC` seconds. |
-| `--headless-render <ID> <OUT.png> [FRAMES]` | Render a wallpaper offscreen via surfaceless EGL and save a PNG. |
+| `--layer <LAYER>` | Window layer: `background` (default, behind desktop icons on macOS), `bottom`, `top`, or `overlay`. |
+| `--stats <SEC>` | Log live FPS, power profile, frame time, and GPU stats every `SEC` seconds. |
+| `--headless-render <ID> <OUT.png> [FRAMES]` | Render a wallpaper offscreen (surfaceless EGL on Linux / CGL on macOS) and save a PNG. |
 | `--verify-all` | Load and render every installed Workshop wallpaper offscreen to check for errors. |
 
 ## Workspace Layout

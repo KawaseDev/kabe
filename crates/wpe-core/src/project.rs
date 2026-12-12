@@ -35,6 +35,41 @@ impl ProjectInfo {
         cli_overrides: &[(String, String)],
     ) -> Result<Self> {
         let candidate = PathBuf::from(id_or_path);
+        // Allow running standalone video files directly (e.g. `kabe --bg /path/to/video.mp4`).
+        if candidate.is_file() {
+            let ext = candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi") {
+                let root_dir = candidate
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let file_name = candidate
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(id_or_path)
+                    .to_string();
+                let stem = candidate
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+                let mut properties = UserProperties::default();
+                properties.apply_cli_overrides(cli_overrides);
+                return Ok(ProjectInfo {
+                    id: stem.clone(),
+                    title: stem,
+                    kind: WallpaperKind::Video,
+                    root_dir,
+                    preset_dir: None,
+                    file: file_name,
+                    properties,
+                });
+            }
+        }
         let dir = if candidate.is_dir() {
             candidate
         } else {

@@ -11,7 +11,12 @@
 //!   SoA particles, bloom, and single-render multi-monitor blitting
 
 pub mod audio;
+#[cfg(target_os = "macos")]
+pub mod cgl_ctx;
+#[cfg(target_os = "linux")]
 pub mod egl_ctx;
+#[cfg(target_os = "macos")]
+pub use cgl_ctx as egl_ctx;
 pub mod fbo_pool;
 pub mod gpu_tex;
 pub mod scene_renderer;

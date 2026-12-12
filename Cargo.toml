@@ -9,6 +9,7 @@ members = [
     "crates/wpe-video",
     "crates/wpe-render",
     "crates/wpe-wayland",
+    "crates/wpe-macos",
     "crates/wpe-cli",
 ]
 
@@ -17,7 +18,7 @@ version = "0.1.3"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/KawaseDev/kabe"
-description = "Wayland-native Wallpaper Engine renderer in Rust"
+description = "Native Wallpaper Engine renderer in Rust for Wayland and macOS"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -45,6 +46,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 rquickjs = { version = "0.9", features = ["bindgen", "array-buffer", "classes", "macro"] }
 fastrand = "2.3"
 rusttype = "0.9"
+texture2ddecoder = "0.1"
 
 [profile.release]
 opt-level = 3

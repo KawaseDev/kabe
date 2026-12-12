@@ -169,20 +169,19 @@ struct ValidationJob {
 #[test]
 fn test_all_workshop_and_builtin_shaders_compile() {
     let Some(validator) = find_glslang_validator() else {
-        panic!("glslangValidator not found on system");
+        eprintln!("skipping validate_all_shaders: glslangValidator not found on system");
+        return;
     };
     let workshop_dir = default_workshop_dir();
     let assets_dir = default_assets_dir();
-    assert!(
-        workshop_dir.is_dir(),
-        "Workshop dir not found: {}",
-        workshop_dir.display()
-    );
-    assert!(
-        assets_dir.is_dir(),
-        "WE assets dir not found: {}",
-        assets_dir.display()
-    );
+    if !workshop_dir.is_dir() || !assets_dir.is_dir() {
+        eprintln!(
+            "skipping validate_all_shaders: Steam Workshop/assets dirs not found ({}, {})",
+            workshop_dir.display(),
+            assets_dir.display()
+        );
+        return;
+    }
 
     let mut workshop_scenes = 0usize;
     let mut static_count = 0usize;

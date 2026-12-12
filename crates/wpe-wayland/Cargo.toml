@@ -3,7 +3,7 @@ name = "wpe-wayland"
 version.workspace = true
 edition.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 wpe-core = { path = "../wpe-core" }
 wpe-video = { path = "../wpe-video" }
 anyhow.workspace = true

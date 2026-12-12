@@ -1,20 +1,34 @@
+#[cfg(target_os = "macos")]
+mod macos_runtime;
+
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::{ImageBuffer, Rgba};
+#[cfg(target_os = "linux")]
 use khronos_egl as egl;
-use tracing::{debug, error, info, trace, warn};
+#[cfg(target_os = "linux")]
+use tracing::{debug, info, trace, warn};
+use tracing::error;
 use tracing_subscriber::EnvFilter;
+#[cfg(target_os = "linux")]
+use wpe_core::MonitorBg;
 use wpe_core::{
-    AssetResolver, ClampMode, CliArgs, MonitorBg, PerfConfig, ProjectInfo, PropertyType,
-    ScalingMode, Vec2, WallpaperKind, default_assets_dir, default_workshop_dir,
+    AssetResolver, ClampMode, CliArgs, PerfConfig, ProjectInfo, PropertyType, ScalingMode, Vec2,
+    WallpaperKind, default_assets_dir, default_workshop_dir,
 };
-use wpe_render::{CursorEventKind, EglContext, RenderOptions, RenderStats, SceneRenderer};
+#[cfg(target_os = "linux")]
+use wpe_render::CursorEventKind;
+use wpe_render::{EglContext, RenderOptions, RenderStats, SceneRenderer};
 use wpe_video::{DecodedFrame, VideoDecoder};
+#[cfg(target_os = "linux")]
 use wpe_wayland::{
     BTN_LEFT, HyprlandTracker, MonitorRequest, OutputSurfaceInfo, SurfaceMode, WaylandApp,
     WaylandPointerEvent,
@@ -64,6 +78,22 @@ fn run() -> Result<()> {
         .unwrap_or_else(default_workshop_dir);
     let assets_dir = args.assets_dir.clone().unwrap_or_else(default_assets_dir);
 
+    if args.list_displays {
+        #[cfg(target_os = "macos")]
+        return macos_runtime::cmd_list_displays();
+        #[cfg(target_os = "linux")]
+        {
+            let globals = wpe_wayland::discover_wayland_globals()?;
+            for o in globals.outputs {
+                println!(
+                    "{} | {}x{} ({},{}) scale={} dpms={}",
+                    o.name, o.width, o.height, o.x, o.y, o.scale, o.dpms_on
+                );
+            }
+            return Ok(());
+        }
+    }
+
     if let Some(ref id) = args.list_properties {
         return cmd_list_properties(id, &workshop_dir);
     }
@@ -85,11 +115,18 @@ fn run() -> Result<()> {
         return cmd_verify_all(&workshop_dir, &assets_dir, &args);
     }
 
-    run_wayland_daemon(&args, &workshop_dir, &assets_dir)
+    #[cfg(target_os = "macos")]
+    {
+        install_signal_handlers();
+        return macos_runtime::run_macos_daemon(&args, &workshop_dir, &assets_dir, &STOP_REQUESTED);
+    }
+
+    #[cfg(target_os = "linux")]
+    wayland_runtime::run_wayland_daemon(&args, &workshop_dir, &assets_dir)
 }
 
 /// Extract global `--set-property`, `--scaling`, `--clamp` when `--screen-root` was not used.
-fn extract_global_set_properties() -> Vec<(String, String)> {
+pub(crate) fn extract_global_set_properties() -> Vec<(String, String)> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut props = Vec::new();
     let mut i = 0;
@@ -108,7 +145,7 @@ fn extract_global_set_properties() -> Vec<(String, String)> {
     props
 }
 
-fn extract_global_scaling_and_clamp() -> (ScalingMode, ClampMode) {
+pub(crate) fn extract_global_scaling_and_clamp() -> (ScalingMode, ClampMode) {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut scaling = ScalingMode::Fill;
     let mut clamp = ClampMode::Clamp;
@@ -264,7 +301,7 @@ fn save_rgba_thumbnail(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> R
     Ok(())
 }
 
-fn resolve_video_path(project: &ProjectInfo) -> Result<PathBuf> {
+pub(crate) fn resolve_video_path(project: &ProjectInfo) -> Result<PathBuf> {
     if let Some(p) = project.resolve_external_file(&project.file) {
         return Ok(p);
     }
@@ -811,17 +848,69 @@ fn verify_single_scene(
 }
 
 // ============================================================================
-// 4. Live Wayland Runtime Loop (Multi-Monitor Dedup + Zero-GL Video + Occlusion)
+// 4. Shared UV Mapping Helper
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct WallpaperKey {
+/// Map top-down normalized monitor UV `(u_mon, v_mon)` (`(0,0)` top-left, `(1,1)` bottom-right)
+/// into exact top-down normalized scene/master-FBO UV accounting for `SceneRenderer::blit_to_screen`
+/// aspect-ratio cropping/letterboxing (`ScalingMode::Fill` / `Default` / `Fit` / `Stretch`).
+///
+/// Matches Wallpaper Engine's `g_PointerPosition` convention (`(0,0)` top-left, `(1,1)` bottom-right)
+/// verified against `cursorripple_apply_force.vert` and `SceneRenderer::update_and_render`.
+pub(crate) fn map_monitor_uv_to_scene_uv(
+    u_mon: f32,
+    v_mon: f32,
+    mon_w: f32,
+    mon_h: f32,
+    scene_w: u32,
+    scene_h: u32,
+    scaling: ScalingMode,
+) -> Vec2 {
+    if !mon_w.is_finite() || !mon_h.is_finite() || mon_w <= 0.0 || mon_h <= 0.0 {
+        return Vec2::new(u_mon.clamp(0.0, 1.0), v_mon.clamp(0.0, 1.0));
+    }
+    let src_aspect = (scene_w.max(1) as f32) / (scene_h.max(1) as f32);
+    let dst_aspect = mon_w / mon_h;
+
+    let uv_scale = match scaling {
+        ScalingMode::Stretch => Vec2::ONE,
+        ScalingMode::Fit => {
+            if dst_aspect > src_aspect {
+                Vec2::new(dst_aspect / src_aspect, 1.0)
+            } else {
+                Vec2::new(1.0, src_aspect / dst_aspect)
+            }
+        }
+        ScalingMode::Fill | ScalingMode::Default => {
+            if dst_aspect > src_aspect {
+                Vec2::new(1.0, src_aspect / dst_aspect)
+            } else {
+                Vec2::new(dst_aspect / src_aspect, 1.0)
+            }
+        }
+    };
+
+    let u = ((u_mon - 0.5) * uv_scale.x + 0.5).clamp(0.0, 1.0);
+    let v = ((v_mon - 0.5) * uv_scale.y + 0.5).clamp(0.0, 1.0);
+    Vec2::new(u, v)
+}
+
+// ============================================================================
+// 5. Live Wayland Runtime Loop (Linux)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+mod wayland_runtime {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub(super) struct WallpaperKey {
     id: String,
     sorted_props: Vec<(String, String)>,
 }
 
-impl WallpaperKey {
-    fn new(id: &str, props: &[(String, String)]) -> Self {
+    impl WallpaperKey {
+        pub(super) fn new(id: &str, props: &[(String, String)]) -> Self {
         // Last override wins for duplicate keys, stored sorted for canonical dedup.
         let mut map = BTreeMap::new();
         for (k, v) in props {
@@ -834,14 +923,14 @@ impl WallpaperKey {
     }
 }
 
-struct MonitorTarget {
-    output_idx: usize,
-    output_name: String,
-    scaling: ScalingMode,
-    clamp: ClampMode,
-    egl_surface: Option<egl::Surface>,
-    surface_generation: u64,
-}
+    pub(super) struct MonitorTarget {
+        pub(super) output_idx: usize,
+        pub(super) output_name: String,
+        pub(super) scaling: ScalingMode,
+        pub(super) clamp: ClampMode,
+        pub(super) egl_surface: Option<egl::Surface>,
+        pub(super) surface_generation: u64,
+    }
 
 struct VideoRuntime {
     decoder: VideoDecoder,
@@ -952,7 +1041,7 @@ fn find_assignment_for_output<'a>(
         })
 }
 
-fn compute_scene_render_size(
+    pub(super) fn compute_scene_render_size(
     targets: &[MonitorTarget],
     outputs: &[OutputSurfaceInfo],
     max_render_height: u32,
@@ -1008,53 +1097,9 @@ fn is_monitor_visible(
     true
 }
 
-/// Map top-down normalized monitor UV `(u_mon, v_mon)` (`(0,0)` top-left, `(1,1)` bottom-right)
-/// into exact top-down normalized scene/master-FBO UV accounting for `SceneRenderer::blit_to_screen`
-/// aspect-ratio cropping/letterboxing (`ScalingMode::Fill` / `Default` / `Fit` / `Stretch`).
-///
-/// Matches Wallpaper Engine's `g_PointerPosition` convention (`(0,0)` top-left, `(1,1)` bottom-right)
-/// verified against `cursorripple_apply_force.vert` and `SceneRenderer::update_and_render`.
-fn map_monitor_uv_to_scene_uv(
-    u_mon: f32,
-    v_mon: f32,
-    mon_w: f32,
-    mon_h: f32,
-    scene_w: u32,
-    scene_h: u32,
-    scaling: ScalingMode,
-) -> Vec2 {
-    if !mon_w.is_finite() || !mon_h.is_finite() || mon_w <= 0.0 || mon_h <= 0.0 {
-        return Vec2::new(u_mon.clamp(0.0, 1.0), v_mon.clamp(0.0, 1.0));
-    }
-    let src_aspect = (scene_w.max(1) as f32) / (scene_h.max(1) as f32);
-    let dst_aspect = mon_w / mon_h;
-
-    let uv_scale = match scaling {
-        ScalingMode::Stretch => Vec2::ONE,
-        ScalingMode::Fit => {
-            if dst_aspect > src_aspect {
-                Vec2::new(dst_aspect / src_aspect, 1.0)
-            } else {
-                Vec2::new(1.0, src_aspect / dst_aspect)
-            }
-        }
-        ScalingMode::Fill | ScalingMode::Default => {
-            if dst_aspect > src_aspect {
-                Vec2::new(1.0, src_aspect / dst_aspect)
-            } else {
-                Vec2::new(dst_aspect / src_aspect, 1.0)
-            }
-        }
-    };
-
-    let u = ((u_mon - 0.5) * uv_scale.x + 0.5).clamp(0.0, 1.0);
-    let v = ((v_mon - 0.5) * uv_scale.y + 0.5).clamp(0.0, 1.0);
-    Vec2::new(u, v)
-}
-
-/// Map surface-local Wayland `wl_pointer` logical coordinates `(sx, sy)` on `output_idx`
-/// into exact scene-normalized UV `(0..1, 0..1)` if `output_idx` belongs to `targets`.
-fn map_surface_pointer_to_scene_uv(
+    /// Map surface-local Wayland `wl_pointer` logical coordinates `(sx, sy)` on `output_idx`
+    /// into exact scene-normalized UV `(0..1, 0..1)` if `output_idx` belongs to `targets`.
+    fn map_surface_pointer_to_scene_uv(
     output_idx: usize,
     sx: f64,
     sy: f64,
@@ -1094,7 +1139,7 @@ fn monitor_logical_rect(info: &OutputSurfaceInfo, hypr: &HyprlandTracker) -> (f3
     )
 }
 
-fn compute_normalized_pointer(
+    pub(super) fn compute_normalized_pointer(
     hovered: Option<(usize, f64, f64)>,
     cursor: (f32, f32),
     targets: &[MonitorTarget],
@@ -1233,7 +1278,7 @@ fn update_video_max_output_size(
     }
 }
 
-fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) -> Result<()> {
+    pub(super) fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) -> Result<()> {
     install_signal_handlers();
 
     let assignments = build_monitor_assignments(args, workshop_dir)?;
@@ -1938,36 +1983,39 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
                         continue;
                     }
 
-                    // Blit the SAME master FBO texture onto every ready visible monitor!
-                    for &ti in &ready_targets {
-                        let t = &inst.targets[ti];
-                        let Some(egl_surf) = t.egl_surface else {
-                            continue;
-                        };
-                        let (phys_w, phys_h) = wayland
-                            .outputs()
-                            .get(t.output_idx)
-                            .map(|o| (o.physical_width.max(1), o.physical_height.max(1)))
-                            .unwrap_or((1920, 1080));
+                    // Skip blitting & compositor swaps when the scene was static/settled this frame!
+                    if !scene.renderer.last_frame_skipped() {
+                        // Blit the SAME master FBO texture onto every ready visible monitor!
+                        for &ti in &ready_targets {
+                            let t = &inst.targets[ti];
+                            let Some(egl_surf) = t.egl_surface else {
+                                continue;
+                            };
+                            let (phys_w, phys_h) = wayland
+                                .outputs()
+                                .get(t.output_idx)
+                                .map(|o| (o.physical_width.max(1), o.physical_height.max(1)))
+                                .unwrap_or((1920, 1080));
 
-                        if let Err(err) = egl.make_current(Some(egl_surf)) {
-                            warn!(output = %t.output_name, error = %err, "eglMakeCurrent(window) failed");
-                            continue;
+                            if let Err(err) = egl.make_current(Some(egl_surf)) {
+                                warn!(output = %t.output_name, error = %err, "eglMakeCurrent(window) failed");
+                                continue;
+                            }
+                            scene
+                                .renderer
+                                .blit_to_screen(phys_w, phys_h, t.scaling, t.clamp);
+                            wayland.request_frame_callback(t.output_idx);
+                            if let Err(err) = egl.swap_buffers(egl_surf) {
+                                warn!(output = %t.output_name, error = %err, "eglSwapBuffers failed");
+                            }
                         }
-                        scene
-                            .renderer
-                            .blit_to_screen(phys_w, phys_h, t.scaling, t.clamp);
-                        wayland.request_frame_callback(t.output_idx);
-                        if let Err(err) = egl.swap_buffers(egl_surf) {
-                            warn!(output = %t.output_name, error = %err, "eglSwapBuffers failed");
-                        }
+
+                        let _ = egl.make_current(None);
+
+                        scene.frames_rendered += 1;
+                        interval_frames += 1;
+                        inst.last_present_at = tick_now;
                     }
-
-                    let _ = egl.make_current(None);
-
-                    scene.frames_rendered += 1;
-                    interval_frames += 1;
-                    inst.last_present_at = tick_now;
                     inst.last_tick_at = tick_now;
 
                     let candidate = inst.next_frame_at + scene_frame_dur;
@@ -2061,6 +2109,7 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
 
     Ok(())
 }
+} // mod wayland_runtime
 
 // ============================================================================
 // Unit tests
@@ -2069,7 +2118,10 @@ fn run_wayland_daemon(args: &CliArgs, workshop_dir: &Path, assets_dir: &Path) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use super::wayland_runtime::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn wallpaper_key_canonicalizes_and_deduplicates_properties() {
         let k1 = WallpaperKey::new(
@@ -2119,6 +2171,7 @@ mod tests {
         assert!(text.contains("Value:"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn render_size_clamps_preserving_aspect() {
         let outputs = vec![
@@ -2276,6 +2329,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn compute_normalized_pointer_prefers_hovered_and_maps_multimonitor_rects() {
         let outputs = vec![
@@ -2400,6 +2454,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn hotplug_detached_monitor_is_not_visible_and_render_size_falls_back_cleanly() {
         let hypr = HyprlandTracker::connect(false);

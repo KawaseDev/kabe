@@ -88,6 +88,14 @@ static FT_RUNTIME: OnceLock<Option<Mutex<FtRuntime>>> = OnceLock::new();
 fn ft_runtime() -> Option<&'static Mutex<FtRuntime>> {
     FT_RUNTIME
         .get_or_init(|| unsafe {
+            #[cfg(target_os = "macos")]
+            let lib = Library::new("libfreetype.6.dylib")
+                .or_else(|_| Library::new("/opt/homebrew/lib/libfreetype.6.dylib"))
+                .or_else(|_| Library::new("/opt/homebrew/opt/freetype/lib/libfreetype.6.dylib"))
+                .or_else(|_| Library::new("/usr/local/lib/libfreetype.6.dylib"))
+                .or_else(|_| Library::new("libfreetype.dylib"))
+                .ok()?;
+            #[cfg(not(target_os = "macos"))]
             let lib = Library::new("libfreetype.so.6")
                 .or_else(|_| Library::new("libfreetype.so"))
                 .ok()?;
@@ -103,7 +111,7 @@ fn ft_runtime() -> Option<&'static Mutex<FtRuntime>> {
             if init(&mut ft_lib) != 0 || ft_lib.is_null() {
                 return None;
             }
-            debug!("initialized system FreeType2 (libfreetype.so.6) for OTF/TTF text rendering");
+            debug!("initialized system FreeType2 for OTF/TTF text rendering");
             Some(Mutex::new(FtRuntime {
                 _lib: lib,
                 ft_lib,
@@ -530,6 +538,21 @@ fn fc_match_path(pattern: &str) -> Option<PathBuf> {
 fn get_system_sans_bytes() -> Option<Arc<Vec<u8>>> {
     SYSTEM_SANS_BYTES
         .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                const MAC_FALLBACKS: &[&str] = &[
+                    "/System/Library/Fonts/Supplemental/Arial.ttf",
+                    "/System/Library/Fonts/SFNS.ttf",
+                    "/System/Library/Fonts/Helvetica.ttc",
+                    "/System/Library/Fonts/HelveticaNeue.ttc",
+                ];
+                for cand in MAC_FALLBACKS {
+                    if let Some(b) = read_font_file_bytes(Path::new(cand)) {
+                        debug!(font = cand, "loaded macOS system sans-serif font");
+                        return Some(b);
+                    }
+                }
+            }
             if let Some(p) = fc_match_path("sans-serif") {
                 if let Some(b) = read_font_file_bytes(&p) {
                     debug!(font = %p.display(), "loaded system sans-serif font via fc-match");
@@ -556,6 +579,21 @@ fn get_system_sans_bytes() -> Option<Arc<Vec<u8>>> {
 fn get_system_cjk_bytes() -> Option<Arc<Vec<u8>>> {
     SYSTEM_CJK_BYTES
         .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                const MAC_CJK_FALLBACKS: &[&str] = &[
+                    "/System/Library/Fonts/PingFang.ttc",
+                    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                    "/System/Library/Fonts/STHeiti Light.ttc",
+                    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                ];
+                for cand in MAC_CJK_FALLBACKS {
+                    if let Some(b) = read_font_file_bytes(Path::new(cand)) {
+                        debug!(font = cand, "loaded macOS system CJK fallback font");
+                        return Some(b);
+                    }
+                }
+            }
             for pat in ["Noto Sans CJK SC", "Noto Sans CJK JP", "sans-serif:lang=zh"] {
                 if let Some(p) = fc_match_path(pat) {
                     if let Some(b) = read_font_file_bytes(&p) {

@@ -6,6 +6,9 @@ use anyhow::Result;
 use crate::transpiler::TranspiledShader;
 
 /// Bump this tag whenever transpiler output format or preamble changes to invalidate stale cache entries.
+#[cfg(target_os = "macos")]
+pub const SHADER_CACHE_VERSION_TAG: &str = "wpe-shader-v3-glsl410";
+#[cfg(not(target_os = "macos"))]
 pub const SHADER_CACHE_VERSION_TAG: &str = "wpe-shader-v3-glsl450";
 
 /// Compute a deterministic 32-byte Blake3 cache key for a shader compilation request.
@@ -52,7 +55,7 @@ pub struct ShaderDiskCache {
 }
 
 impl ShaderDiskCache {
-    /// Default cache directory (`$XDG_CACHE_HOME/kabe/shaders` or `~/.cache/kabe/shaders`).
+    /// Default cache directory (`$XDG_CACHE_HOME/kabe/shaders`, `~/Library/Caches/kabe/shaders` on macOS, or `~/.cache/kabe/shaders`).
     pub fn default_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
             if !xdg.is_empty() {
@@ -60,7 +63,18 @@ impl ShaderDiskCache {
             }
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-        PathBuf::from(home).join(".cache").join("kabe").join("shaders")
+        #[cfg(target_os = "macos")]
+        {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("kabe")
+                .join("shaders")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            PathBuf::from(home).join(".cache").join("kabe").join("shaders")
+        }
     }
 
     pub fn open_default() -> Self {

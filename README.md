@@ -2,14 +2,15 @@
 
 # kabe `壁`
 
-**Wayland-native Wallpaper Engine renderer written in Rust**
+**Wayland & macOS native Wallpaper Engine renderer written in Rust**
 
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Wayland](https://img.shields.io/badge/Wayland-wlr--layer--shell-FFBC00?style=flat-square&logo=wayland&logoColor=black)](https://wayland.freedesktop.org/)
-[![OpenGL](https://img.shields.io/badge/OpenGL-4.6%20Core-5586A4?style=flat-square&logo=opengl&logoColor=white)](https://www.opengl.org/)
+[![macOS](https://img.shields.io/badge/macOS-AppKit%20%2B%20AVFoundation%20%2B%20IOSurface-000000?style=flat-square&logo=apple&logoColor=white)](https://developer.apple.com/macos/)
+[![OpenGL](https://img.shields.io/badge/OpenGL-4.6%20%2F%204.1%20Core-5586A4?style=flat-square&logo=opengl&logoColor=white)](https://www.opengl.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 
-*Drop-in CLI compatibility with `linux-wallpaperengine`. Zero-copy VA-API video, full SceneScript/puppet support, and a 7 MB single binary.*
+*Drop-in CLI compatibility with `linux-wallpaperengine`. Zero-GL hardware video on both Linux (VA-API DMABUF) and macOS (AVFoundation Media Engine), full SceneScript/puppet support, battery-aware power management, and a ~6-7 MB single binary.*
 
 </div>
 
@@ -23,19 +24,21 @@ Most Wallpaper Engine ports on Linux decode video through CPU pipelines, spin up
 
 ```text
 Video wallpapers (no OpenGL context):
-  MP4/WebM -> FFmpeg + VA-API VCN decode -> VA-API VPP (NV12 -> XR24 + HQ scale)
-           -> DRM PRIME fd -> zwp_linux_dmabuf_v1 + wp_viewporter -> Compositor
+  Linux: MP4/WebM -> FFmpeg + VA-API VCN decode -> VA-API VPP (NV12 -> XR24 + HQ scale)
+                  -> DRM PRIME fd -> zwp_linux_dmabuf_v1 + wp_viewporter -> Compositor
+  macOS: MP4/MOV  -> AVQueuePlayer + AVPlayerLooper (Apple Media Engine)
+                  -> AVPlayerLayer -> WindowServer hardware compositor
 
-Scene wallpapers (OpenGL 4.6 Core + EGL):
-  PKG/TEX/MDL -> Static layer baking + BLAKE3 shader cache + QuickJS SceneScript
-              -> Single offscreen render -> Blit to all monitors sharing that scene
+Scene wallpapers (OpenGL 4.6 Core on Linux / OpenGL 4.1 Core CGL on macOS):
+  PKG/TEX/MDL -> Static layer baking + idle-frame skipping + BLAKE3 shader cache + QuickJS SceneScript
+              -> Single offscreen render -> Blit to all monitors (EGL on Wayland / zero-copy IOSurface on macOS)
 ```
 
-- **Zero-GL video fast path:** Video wallpapers decode in hardware through VA-API, convert `NV12 -> XRGB8888` and downscale to monitor resolution in VA-API VPP (`VA_FILTER_SCALING_HQ`), and attach directly to Wayland via `zwp_linux_dmabuf_v1` + `wp_viewporter`. No OpenGL context is created.
-- **Single-render multi-monitor sharing:** Monitors showing the same wallpaper share one scene instance and one render pass, blitting the master framebuffer to each output's EGL surface.
-- **Lazy zero-copy video textures:** Scenes with multiple embedded MP4 `.tex` files decode only visible layers, release idle decoders, and import frames straight into `GL_TEXTURE_2D` via `EGLImageKHR`.
-- **Static layer baking:** A static shader analyzer identifies layers unaffected by time, cursor, audio, or scripts and bakes them once into cached textures.
-- **Compositor-aware pausing & hotplug:** On Hyprland, `kabe` tracks true fullscreen windows, DPMS state, and global cursor coordinates over Hyprland IPC with zero subprocess spawning. Monitor unplug/replug events reattach layer and EGL surfaces automatically.
+- **Zero-GL video fast path:** On Linux, video wallpapers decode in hardware through VA-API, convert `NV12 -> XRGB8888` and downscale in VA-API VPP (`VA_FILTER_SCALING_HQ`), and attach directly to Wayland via `zwp_linux_dmabuf_v1` + `wp_viewporter`. On macOS, video wallpapers stream straight through `AVQueuePlayer` + `AVPlayerLooper` -> `AVPlayerLayer` on the Apple Media Engine & WindowServer hardware compositor. No OpenGL context is created on either platform.
+- **Single-render multi-monitor sharing:** Monitors showing the same wallpaper share one scene instance and one render pass, blitting the master framebuffer to each output's EGL surface (Linux) or triple-buffered `IOSurface` (macOS).
+- **Lazy zero-copy video textures:** Scenes with multiple embedded MP4 `.tex` files decode only visible layers, release idle decoders, and import frames via `EGLImageKHR` (Linux VA-API) or VideoToolbox + Accelerate SIMD with reusable buffers (macOS).
+- **Static layer baking & idle-frame skipping:** A static shader analyzer bakes static layers once into cached textures, and settled/static scenes skip OpenGL draw calls and compositor swaps entirely (`0.0% CPU` idle).
+- **Compositor, occlusion & battery-aware pausing:** On Hyprland, `kabe` tracks true fullscreen windows, DPMS state, and global cursor over IPC with zero subprocesses. On macOS, `kabe` automatically detects battery power (IOKit), Low Power Mode, thermal pressure, display/system sleep, screen lock, and per-display fullscreen/maximized window occlusion, while running on Apple Silicon Efficiency cores (`QOS_CLASS_UTILITY`). Monitor hotplug reattaches surfaces automatically on both platforms.
 
 ## Benchmarks
 
@@ -49,22 +52,31 @@ Measured on an AMD Radeon RX 9070 XT (Mesa 26.3.1, VA-API 1.24) driving dual mon
 | **121 Workshop particle systems combined (5,576 particles)** | **0.299 ms/frame** | - |
 | **Stripped release binary** | **7.3 MB** | ~281 MB (with bundled CEF) |
 
-Shader transpilation compiles 521/521 tested shader pairs (402 Workshop + 119 built-in Wallpaper Engine shaders) cleanly to GLSL 450 Core under `glslangValidator -l` and Mesa.
+Measured on an Apple M5 Pro MacBook Pro (macOS, on battery, Retina `3024x1964` display capped to `1440p` internal render):
+
+| Workload | `kabe` (macOS) | Notes |
+| :--- | :--- | :--- |
+| **Hardware video wallpaper (`AVFoundation`)** | **1.6–1.8% CPU**, **0% 3D GPU**, 72 MB RAM | Zero OpenGL context, Media Engine + `AVPlayerLayer` |
+| **Animated scene (`2560x1440`, particles + JS + text)** | **2.7% CPU**, **0.52 ms GPU**, 100 MB RAM | 30 FPS battery profile, zero-copy `IOSurface` |
+| **Static / settled scene** | **0.0% CPU**, **0 draws**, 72 MB RAM | Automatic idle-frame skipping + wakeup backoff |
+| **Stripped ARM64 release binary** | **5.7 MB** | Zero Homebrew dependencies required |
+
+Shader transpilation compiles 521/521 tested shader pairs (402 Workshop + 119 built-in Wallpaper Engine shaders) cleanly to GLSL 450 Core under `glslangValidator -l` and Mesa (and targets GLSL 410 Core on macOS OpenGL 4.1).
 
 ## Feature Support
 
 | Feature | Status | Notes |
 | :--- | :---: | :--- |
 | **Scene wallpapers** | Supported | `PKGV0001-0024`, `TEXV0005` (`TEXB0001-0004`, LZ4, DXT/BCn, PNG/JPEG, spritesheets, embedded MP4) |
-| **Video wallpapers** | Supported | Zero-copy VA-API DMABUF fast path with software fallback |
+| **Video wallpapers** | Supported | Zero-GL VA-API DMABUF (Linux), NVDEC/software fallback, zero-GL `AVPlayerLayer` + VideoToolbox (macOS), standalone MP4/MOV support |
 | **Preset wallpapers** | Supported | Resolves parent workshop dependencies and overrides automatically |
 | **Puppet / skeletal animation** | Supported | `MDLV0016/0017/0021/0023` + `MDLS`/`MDAT`/`MDLA`/`MDLE`, bone skinning, timeline keyframes |
 | **SceneScript (JavaScript)** | Supported | Embedded QuickJS (`rquickjs`), loads Wallpaper Engine `baseclasses.js` + `jsmodules` |
 | **Particles** | Supported | SoA simulator, `Sprite`, `SpriteTrail`, `Rope`, `RopeTrail`, `starttime` pre-warm |
-| **Shaders & post-processing** | Supported | WE HLSL/GLSL -> GLSL 450 Core transpiler, BLAKE3 disk cache, persistent feedback FBOs |
-| **Dynamic text layers** | Supported | FreeType2 (`.ttf` and `.otf`), supersampled + mipmapped |
-| **Audio visualization** | Supported | 256-bin FFT spectrum via PulseAudio / PipeWire (`libpulse-simple.so.0`) |
-| **Mouse interaction & parallax** | Supported | `wl_seat`/`wl_pointer` click and drag on bare desktop, Hyprland IPC global cursor |
+| **Shaders & post-processing** | Supported | WE HLSL/GLSL -> GLSL 450/410 Core transpiler, BLAKE3 disk cache, persistent feedback FBOs |
+| **Dynamic text layers** | Supported | FreeType2 (`.ttf` and `.otf`) + native macOS system/CJK fonts, supersampled + mipmapped |
+| **Audio visualization** | Supported | 256-bin FFT spectrum via PulseAudio / PipeWire on Linux (`libpulse-simple.so.0`) |
+| **Mouse interaction & parallax** | Supported | `wl_seat`/`wl_pointer` & Hyprland IPC (Linux); `NSEvent` global cursor & clicks with zero permissions (macOS) |
 | **Multi-monitor & hotplug** | Supported | Per-output `--screen-root`, automatic recovery on monitor disconnect/reconnect |
 | **Web wallpapers (CEF)** | Not supported | Intentionally omitted to avoid bundling Chromium |
 
@@ -73,6 +85,17 @@ Shader transpilation compiles 521/521 tested shader pairs (402 Workshop + 119 bu
 ### Dependencies
 
 `kabe` links dynamically against FFmpeg, libva, OpenGL/EGL, Wayland, and FreeType2 (`libpulse-simple` is loaded dynamically at runtime for audio reactivity).
+
+**macOS (Apple Silicon & Intel, zero Homebrew dependencies required):**
+```bash
+# Requires only Xcode Command Line Tools (`xcode-select --install`) and Rust
+cargo build --release -p wpe-cli
+install -m755 target/release/kabe ~/.local/bin/kabe
+
+# List connected displays and run a wallpaper or standalone MP4/MOV
+kabe --list-displays
+kabe --bg /path/to/wallpaper_or_video.mp4
+```
 
 **Arch Linux / Artix:**
 ```bash
@@ -162,6 +185,12 @@ kabe --list-properties 2405325321
 | `--disable-mouse` | Disable cursor interaction. |
 | `--disable-parallax` | Disable camera parallax. |
 | `--no-fullscreen-pause` | Keep rendering while a fullscreen window covers the output. |
+| `--battery-fps <N>` | FPS cap when running on battery power on macOS (default: `30`). |
+| `--low-power-fps <N>` | FPS cap when macOS Low Power Mode is enabled (default: `15`, `0` = pause). |
+| `--pause-on-battery` | Pause playback completely while on battery power. |
+| `--pause-on-low-power` | Pause playback completely while Low Power Mode is active. |
+| `--no-power-save` | Disable automatic battery, Low Power Mode, and thermal throttling. |
+| `--list-displays` | List connected display names/IDs and exit. |
 | `--set-property <k=v>` | Override a `project.json` user property. |
 | `--list-properties <ID>` | Print configurable properties for a wallpaper and exit. |
 | `--assets-dir <DIR>` | Override the Steam Wallpaper Engine `assets/` directory. |
@@ -175,24 +204,26 @@ kabe --list-properties 2405325321
 
 ## Workspace Layout
 
-`kabe` is organized as a 9-crate Rust workspace:
+`kabe` is organized as a 10-crate Rust workspace:
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `crates/wpe-core` | CLI parser, `project.json` & preset dependency resolver, asset VFS, user properties |
+| `crates/wpe-core` | CLI parser, `project.json` & preset dependency resolver, standalone video loader, asset VFS, user properties |
 | `crates/wpe-formats` | Parsers for `PKG`, `TEX` (LZ4/BCn/spritesheets/embedded MP4), `MDL`, `scene.json`, materials, keyframes |
-| `crates/wpe-shader` | Wallpaper Engine HLSL/GLSL to GLSL 450 Core transpiler, static dependency analyzer, BLAKE3 cache |
+| `crates/wpe-shader` | Wallpaper Engine HLSL/GLSL to GLSL 450/410 Core transpiler, static dependency analyzer, BLAKE3 cache |
 | `crates/wpe-script` | QuickJS (`rquickjs`) SceneScript VM with `engine`, `thisLayer`, `thisScene`, `Vec2`/`Vec3`/`Vec4` bindings |
 | `crates/wpe-particles` | SoA particle simulator and geometry builder (`Sprite`, `SpriteTrail`, `Rope`, `RopeTrail`) |
-| `crates/wpe-video` | FFmpeg + libva C shim for VA-API decode, hardware VPP color/scale, DMABUF export, and animated GIF/image decoding |
-| `crates/wpe-render` | OpenGL 4.6 Core + EGL renderer, FBO pool, static layer baker, puppet skinning, FreeType2 text, PulseAudio FFT |
+| `crates/wpe-video` | FFmpeg + libva/NVDEC C shim (Linux) and native AVFoundation/VideoToolbox + Accelerate Obj-C shim (macOS), plus animated GIF/image decoding |
+| `crates/wpe-render` | OpenGL 4.6/4.1 Core renderer (EGL on Linux, CGL/IOSurface on macOS), FBO pool, BC7/ETC fallback, static layer baker, idle-frame skipping, puppet skinning, FreeType2 text, PulseAudio FFT |
 | `crates/wpe-wayland` | `zwlr_layer_shell_v1`, `zwp_linux_dmabuf_v1`, `wp_viewporter`, `wl_pointer`, hotplug recovery, Hyprland IPC |
-| `crates/wpe-cli` | `kabe` binary entry point, multi-monitor runtime, zero-GL video path, verification tooling |
+| `crates/wpe-macos` | Native AppKit desktop windows, `AVPlayerLayer` zero-GL video, zero-copy `IOSurface` presentation, occlusion, IOKit battery/Low Power/thermal & sleep observer |
+| `crates/wpe-cli` | `kabe` binary entry point, multi-monitor Wayland & macOS runtimes, zero-GL video path, verification tooling |
 
-## GPU Compatibility
+## Platform & GPU Compatibility
 
-- **AMD / Intel (Mesa + VA-API):** Full support, including zero-copy VA-API video decode, VPP scaling, and `EGLImageKHR` video textures. Developed and tested on AMD RDNA 4 (RX 9070 XT, Mesa 26.3).
-- **NVIDIA (Wayland + NVDEC):** Scene wallpapers render through standard `EGL_PLATFORM_WAYLAND_KHR` + OpenGL 4.6 Core (requires `nvidia-drm.modeset=1`, 555+ explicit sync driver recommended). Video wallpapers and embedded MP4 scene textures automatically use FFmpeg NVDEC (`AV_HWDEVICE_TYPE_CUDA`) hardware decoding via FFmpeg's dynamic CUDA loader (no CUDA Toolkit build dependency required), downscaling output to monitor resolution before upload. Set `WPE_HWACCEL=vaapi|nvdec|none` or `WPE_CUDA_DEVICE=<idx>` to override automatic backend selection.
+- **macOS (Apple Silicon & Intel):** Native AppKit desktop wallpaper windows (`kCGDesktopWindowLevel + 1`), zero-GL hardware video via `AVFoundation` / Apple Media Engine, zero-copy `IOSurface` + OpenGL 4.1 Core CGL scenes (with automatic CPU decode fallback for BC7/ETC1/ETC2), automatic battery/Low Power Mode/thermal/sleep/occlusion pausing, and Apple Silicon E-core QoS scheduling. Zero Homebrew runtime dependencies.
+- **Linux — AMD / Intel (Mesa + VA-API):** Full support, including zero-copy VA-API video decode, VPP scaling, and `EGLImageKHR` video textures. Developed and tested on AMD RDNA 4 (RX 9070 XT, Mesa 26.3).
+- **Linux — NVIDIA (Wayland + NVDEC):** Scene wallpapers render through standard `EGL_PLATFORM_WAYLAND_KHR` + OpenGL 4.6 Core (requires `nvidia-drm.modeset=1`, 555+ explicit sync driver recommended). Video wallpapers and embedded MP4 scene textures automatically use FFmpeg NVDEC (`AV_HWDEVICE_TYPE_CUDA`) hardware decoding via FFmpeg's dynamic CUDA loader (no CUDA Toolkit build dependency required), downscaling output to monitor resolution before upload. Set `WPE_HWACCEL=vaapi|nvdec|none` or `WPE_CUDA_DEVICE=<idx>` to override automatic backend selection.
 
 ## Contributing
 
@@ -204,6 +235,6 @@ Inspired by [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallp
 
 ## Requirements & Legal
 
-You must own [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/) on Steam. `kabe` reads the official Wallpaper Engine `assets/` directory and your subscribed Workshop items from your local Steam installation (`~/.local/share/Steam/steamapps/common/wallpaper_engine/assets` and `~/.local/share/Steam/steamapps/workshop/content/431960` by default).
+You must own [Wallpaper Engine](https://store.steampowered.com/app/431960/Wallpaper_Engine/) on Steam. `kabe` reads the official Wallpaper Engine `assets/` directory and your subscribed Workshop items from your local Steam installation (`~/.local/share/Steam/steamapps/...` on Linux and `~/Library/Application Support/Steam/steamapps/...` on macOS by default), or standalone local video files / directories via `--bg`.
 
 This project is an independent open-source renderer licensed under the [MIT License](LICENSE). It is not affiliated with or endorsed by Wallpaper Engine Team.

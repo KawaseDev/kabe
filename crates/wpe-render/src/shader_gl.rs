@@ -432,6 +432,12 @@ ivec4 min(ivec4 a, int b) { return _wpe_b_min(a, b); }
 
 fn compile_shader_stage(gl: &glow::Context, stage: u32, src: &str) -> Result<glow::Shader> {
     let clean = sanitize_glsl_for_mesa(src);
+    #[cfg(target_os = "macos")]
+    let clean: std::borrow::Cow<'_, str> = if clean.contains("#version 450 core") {
+        std::borrow::Cow::Owned(clean.replace("#version 450 core", "#version 410 core"))
+    } else {
+        clean
+    };
     unsafe {
         let sh = gl
             .create_shader(stage)

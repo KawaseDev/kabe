@@ -1,22 +1,28 @@
+#[cfg(target_os = "linux")]
 pub mod client;
+#[cfg(target_os = "linux")]
 pub mod dmabuf;
+#[cfg(target_os = "linux")]
 pub mod hyprland;
 
+#[cfg(target_os = "linux")]
 pub use client::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, DiscoveredGlobals, DiscoveredOutput, MonitorRequest,
     OutputSurfaceInfo, SurfaceMode, WaylandApp, WaylandPointerEvent, discover_wayland_globals,
     parse_layer, probe_dmabuf_import,
 };
+#[cfg(target_os = "linux")]
 pub use dmabuf::{
     BufferTag, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, ViewportTransform, apply_viewport,
     compute_viewport_transform, create_dmabuf_wl_buffer, rgba_to_xrgb8888_le,
 };
+#[cfg(target_os = "linux")]
 pub use hyprland::{
     DEFAULT_CURSOR_POLL_INTERVAL, HyprlandTracker, MonitorHyprState, is_relevant_socket2_event,
     parse_cursor_pos, parse_monitors_and_clients_json, resolve_hyprland_sockets,
 };
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use wpe_core::ScalingMode;

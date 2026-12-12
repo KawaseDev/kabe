@@ -88,12 +88,17 @@ fn build_preamble(
     stage: ShaderStage,
     macros: &AHashMap<String, String>,
     emit_frag_color: bool,
-    enable_viewport_layer: bool,
+    #[allow(unused_variables)] enable_viewport_layer: bool,
 ) -> String {
     let mut s = String::with_capacity(2048);
-    s.push_str("#version 450 core\n");
-    if stage == ShaderStage::Vertex && enable_viewport_layer {
-        s.push_str("#extension GL_ARB_shader_viewport_layer_array : enable\n");
+    #[cfg(target_os = "macos")]
+    s.push_str("#version 410 core\n");
+    #[cfg(not(target_os = "macos"))]
+    {
+        s.push_str("#version 450 core\n");
+        if stage == ShaderStage::Vertex && enable_viewport_layer {
+            s.push_str("#extension GL_ARB_shader_viewport_layer_array : enable\n");
+        }
     }
     s.push_str("#define GLSL 1\n");
     s.push_str("#define HIGHPRECISION 1\n");

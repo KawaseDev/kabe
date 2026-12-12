@@ -126,6 +126,9 @@ pub fn build_macro_table(
     // Platform / dialect macros (GLSL active, HLSL explicitly NOT defined)
     macros.insert("GLSL".to_string(), "1".to_string());
     macros.insert("HIGHPRECISION".to_string(), "1".to_string());
+    #[cfg(target_os = "macos")]
+    macros.insert("__VERSION__".to_string(), "410".to_string());
+    #[cfg(not(target_os = "macos"))]
     macros.insert("__VERSION__".to_string(), "450".to_string());
     macros.insert("GL_core_profile".to_string(), "1".to_string());
 

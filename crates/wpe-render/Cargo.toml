@@ -17,8 +17,11 @@ glam.workspace = true
 bytemuck.workspace = true
 ahash.workspace = true
 glow.workspace = true
-khronos-egl.workspace = true
 libloading.workspace = true
 libc.workspace = true
 image.workspace = true
 rusttype.workspace = true
+texture2ddecoder.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+khronos-egl.workspace = true

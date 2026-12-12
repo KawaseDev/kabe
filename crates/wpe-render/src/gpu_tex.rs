@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use glam::{Vec2, Vec4};
@@ -50,6 +51,7 @@ pub enum AnimatedTexSource {
         dmabuf_disabled: bool,
         current_egl_image: *mut c_void,
         _current_dmabuf: Option<DmaBufFrame>,
+        rgba_scratch: Vec<u8>,
     },
     Gif {
         image: AnimatedImage,
@@ -487,6 +489,7 @@ impl GpuTexture {
             dmabuf_disabled: dmabuf_disabled || !is_vaapi,
             current_egl_image,
             _current_dmabuf: current_dmabuf,
+            rgba_scratch: Vec::new(),
         };
         true
     }
@@ -617,6 +620,7 @@ impl GpuTexture {
                 dmabuf_disabled,
                 current_egl_image,
                 _current_dmabuf,
+                rgba_scratch,
                 ..
             } => {
                 *inactive_sec = 0.0;
@@ -714,9 +718,9 @@ impl GpuTexture {
                     }
                 }
 
-                // Software / RGBA fallback path (skip glGenerateMipmap to keep fallback fast!)
-                match decoder.next_frame_rgba() {
-                    Ok((w, h, rgba, _)) => {
+                // Software / VideoToolbox / NVDEC RGBA upload path (reusing `rgba_scratch` to avoid per-frame allocations!)
+                match decoder.next_frame_rgba_into(rgba_scratch) {
+                    Ok((w, h, _)) => {
                         upload_video_rgba8_update(
                             gl,
                             self.tex,
@@ -726,7 +730,7 @@ impl GpuTexture {
                             &mut self.img_height,
                             w,
                             h,
-                            &rgba,
+                            rgba_scratch,
                             self.flags,
                         );
                         true
@@ -1034,6 +1038,64 @@ fn upload_rgba8_texture(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GlTexCaps {
+    has_bptc: bool,
+    has_etc1: bool,
+    has_etc2: bool,
+}
+
+static GL_TEX_CAPS: OnceLock<GlTexCaps> = OnceLock::new();
+
+fn gl_tex_caps(gl: &glow::Context) -> GlTexCaps {
+    *GL_TEX_CAPS.get_or_init(|| {
+        let exts = gl.supported_extensions();
+        let has_bptc = exts.contains("GL_ARB_texture_compression_bptc")
+            || exts.contains("GL_EXT_texture_compression_bptc");
+        let has_etc2 = exts.contains("GL_ARB_ES3_compatibility");
+        let has_etc1 = has_etc2 || exts.contains("GL_OES_compressed_ETC1_RGB8_texture");
+        debug!(has_bptc, has_etc1, has_etc2, "probed OpenGL compressed texture capabilities");
+        GlTexCaps {
+            has_bptc,
+            has_etc1,
+            has_etc2,
+        }
+    })
+}
+
+/// Software-decode BC7 / ETC1 / ETC2 mipmap data into RGBA8 when the active OpenGL driver
+/// (such as macOS OpenGL 4.1 Core) does not expose hardware compressed upload extensions.
+fn decode_compressed_to_rgba8(
+    format: TexFormat,
+    width: usize,
+    height: usize,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let px_count = width
+        .checked_mul(height)
+        .ok_or_else(|| anyhow!("texture dimensions overflow ({width}x{height})"))?;
+    let mut argb = vec![0u32; px_count];
+    let res = match format {
+        TexFormat::Bc7 => texture2ddecoder::decode_bc7(data, width, height, &mut argb),
+        TexFormat::Etc1Rgb8 => texture2ddecoder::decode_etc1(data, width, height, &mut argb),
+        TexFormat::Etc2Rgba8 => {
+            texture2ddecoder::decode_etc2_rgba8(data, width, height, &mut argb)
+        }
+        other => return Err(anyhow!("no CPU fallback decoder for {other:?}")),
+    };
+    res.map_err(|e| anyhow!("CPU decode of {format:?} ({width}x{height}) failed: {e}"))?;
+
+    // texture2ddecoder outputs packed 0xAARRGGBB u32s -> unpack to [R, G, B, A] bytes.
+    let mut rgba = Vec::with_capacity(px_count * 4);
+    for px in argb {
+        rgba.push(((px >> 16) & 0xFF) as u8);
+        rgba.push(((px >> 8) & 0xFF) as u8);
+        rgba.push((px & 0xFF) as u8);
+        rgba.push(((px >> 24) & 0xFF) as u8);
+    }
+    Ok(rgba)
+}
+
 fn compressed_block_bytes(format: TexFormat) -> Option<(u32, usize)> {
     match format {
         TexFormat::Dxt1 => Some((GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 8)),
@@ -1094,8 +1156,17 @@ fn upload_raw_mipmaps(
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
 
         let mut uploaded_levels = 0i32;
+        let mut uploaded_as_rgba_fallback = false;
 
         if let Some((gl_internal, block_bytes)) = compressed_block_bytes(format) {
+            let caps = gl_tex_caps(gl);
+            let hw_supported = match format {
+                TexFormat::Bc7 => caps.has_bptc,
+                TexFormat::Etc1Rgb8 => caps.has_etc1,
+                TexFormat::Etc2Rgba8 => caps.has_etc2,
+                _ => true,
+            };
+
             for (level, mip) in mipmaps.iter().enumerate() {
                 if mip.width == 0 || mip.height == 0 || mip.data.is_empty() {
                     break;
@@ -1117,16 +1188,37 @@ fn upload_raw_mipmaps(
                     }
                     break;
                 }
-                gl.compressed_tex_image_2d(
-                    glow::TEXTURE_2D,
-                    level as i32,
-                    gl_internal as i32,
-                    mip.width as i32,
-                    mip.height as i32,
-                    0,
-                    expected as i32,
-                    &mip.data[..expected],
-                );
+                if hw_supported {
+                    gl.compressed_tex_image_2d(
+                        glow::TEXTURE_2D,
+                        level as i32,
+                        gl_internal as i32,
+                        mip.width as i32,
+                        mip.height as i32,
+                        0,
+                        expected as i32,
+                        &mip.data[..expected],
+                    );
+                } else {
+                    uploaded_as_rgba_fallback = true;
+                    let rgba = decode_compressed_to_rgba8(
+                        format,
+                        mip.width as usize,
+                        mip.height as usize,
+                        &mip.data[..expected],
+                    )?;
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        level as i32,
+                        glow::RGBA8 as i32,
+                        mip.width as i32,
+                        mip.height as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&rgba)),
+                    );
+                }
                 uploaded_levels += 1;
             }
         } else if let Some((internal, px_fmt, px_type, bpp)) = uncompressed_gl_spec(format) {
@@ -1172,7 +1264,7 @@ fn upload_raw_mipmaps(
         }
 
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-        let is_compressed = compressed_block_bytes(format).is_some();
+        let is_compressed = compressed_block_bytes(format).is_some() && !uploaded_as_rgba_fallback;
         let can_gen_mips = !is_compressed
             && uploaded_levels == 1
             && !flags.contains(TexFlags::NO_INTERPOLATION)
@@ -1205,6 +1297,17 @@ fn crop_padded_texture_gpu(
     format: TexFormat,
     flags: TexFlags,
 ) -> Result<glow::Texture> {
+    #[cfg(target_os = "macos")]
+    const VERT: &str = r#"#version 410 core
+uniform vec2 u_UvScale;
+out vec2 v_Uv;
+void main() {
+    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    gl_Position = vec4(p, 0.0, 1.0);
+    v_Uv = (p * 0.5 + 0.5) * u_UvScale;
+}
+"#;
+    #[cfg(not(target_os = "macos"))]
     const VERT: &str = r#"#version 450 core
 uniform vec2 u_UvScale;
 out vec2 v_Uv;
@@ -1214,6 +1317,16 @@ void main() {
     v_Uv = (p * 0.5 + 0.5) * u_UvScale;
 }
 "#;
+    #[cfg(target_os = "macos")]
+    const FRAG: &str = r#"#version 410 core
+uniform sampler2D u_Src;
+in vec2 v_Uv;
+out vec4 o_Color;
+void main() {
+    o_Color = textureLod(u_Src, v_Uv, 0.0);
+}
+"#;
+    #[cfg(not(target_os = "macos"))]
     const FRAG: &str = r#"#version 450 core
 uniform sampler2D u_Src;
 in vec2 v_Uv;

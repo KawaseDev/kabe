@@ -54,13 +54,49 @@ pub fn normalize_asset_path(p: &str) -> String {
     s.trim_start_matches('/').to_string()
 }
 
-/// Default Steam paths on Linux.
+/// Default Steam Workshop directory (`431960` = Wallpaper Engine) for the current OS.
 pub fn default_workshop_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    std::path::PathBuf::from(home).join(".local/share/Steam/steamapps/workshop/content/431960")
+    let home_path = std::path::PathBuf::from(home);
+    #[cfg(target_os = "macos")]
+    {
+        let mac_path = home_path
+            .join("Library/Application Support/Steam/steamapps/workshop/content/431960");
+        if mac_path.is_dir() {
+            return mac_path;
+        }
+        let xdg_path = home_path.join(".local/share/Steam/steamapps/workshop/content/431960");
+        if xdg_path.is_dir() {
+            return xdg_path;
+        }
+        mac_path
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home_path.join(".local/share/Steam/steamapps/workshop/content/431960")
+    }
 }
 
+/// Default Wallpaper Engine official `assets/` directory for the current OS.
 pub fn default_assets_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    std::path::PathBuf::from(home).join(".local/share/Steam/steamapps/common/wallpaper_engine/assets")
+    let home_path = std::path::PathBuf::from(home);
+    #[cfg(target_os = "macos")]
+    {
+        let mac_path = home_path
+            .join("Library/Application Support/Steam/steamapps/common/wallpaper_engine/assets");
+        if mac_path.is_dir() {
+            return mac_path;
+        }
+        let xdg_path = home_path
+            .join(".local/share/Steam/steamapps/common/wallpaper_engine/assets");
+        if xdg_path.is_dir() {
+            return xdg_path;
+        }
+        mac_path
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home_path.join(".local/share/Steam/steamapps/common/wallpaper_engine/assets")
+    }
 }

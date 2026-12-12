@@ -1,0 +1,16 @@
+[package]
+name = "wpe-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native macOS AppKit/CoreAnimation/AVFoundation desktop wallpaper host for kabe"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wpe-core = { path = "../wpe-core" }
+anyhow.workspace = true
+tracing.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.2"

@@ -1,6 +1,41 @@
 fn main() {
-    println!("cargo:rerun-if-changed=src/video_shim.c");
     println!("cargo:rerun-if-changed=build.rs");
+
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" {
+        build_macos();
+    } else {
+        build_linux();
+    }
+}
+
+fn build_macos() {
+    println!("cargo:rerun-if-changed=src/video_shim_macos.m");
+
+    let mut build = cc::Build::new();
+    build
+        .file("src/video_shim_macos.m")
+        .opt_level(2)
+        .flag("-fobjc-arc")
+        .flag_if_supported("-Wall")
+        .flag_if_supported("-Wextra")
+        .flag_if_supported("-Wno-unused-parameter")
+        .flag_if_supported("-Wno-deprecated-declarations");
+    build.compile("wpe_video_shim");
+
+    for fw in [
+        "Foundation",
+        "AVFoundation",
+        "CoreMedia",
+        "CoreVideo",
+        "Accelerate",
+    ] {
+        println!("cargo:rustc-link-lib=framework={fw}");
+    }
+}
+
+fn build_linux() {
+    println!("cargo:rerun-if-changed=src/video_shim.c");
 
     let libs = [
         "libavformat",

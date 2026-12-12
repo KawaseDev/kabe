@@ -124,6 +124,8 @@ pub enum HwBackend {
     Vaapi,
     /// NVIDIA NVDEC (`AV_HWDEVICE_TYPE_CUDA`) hardware decode.
     Nvdec,
+    /// Apple VideoToolbox / AVFoundation Media Engine hardware decode.
+    VideoToolbox,
 }
 
 impl HwBackend {
@@ -131,6 +133,7 @@ impl HwBackend {
         match raw {
             1 => Self::Vaapi,
             2 => Self::Nvdec,
+            3 => Self::VideoToolbox,
             _ => Self::None,
         }
     }
@@ -142,6 +145,7 @@ impl std::fmt::Display for HwBackend {
             Self::None => f.write_str("software"),
             Self::Vaapi => f.write_str("vaapi"),
             Self::Nvdec => f.write_str("nvdec"),
+            Self::VideoToolbox => f.write_str("videotoolbox"),
         }
     }
 }
@@ -437,11 +441,20 @@ impl VideoDecoder {
     /// tightly-packed RGBA8 bytes (honoring `set_max_output_size`).
     /// Returns `(width, height, rgba_bytes, pts_sec)`.
     pub fn next_frame_rgba(&mut self) -> Result<(u32, u32, Vec<u8>, f64)> {
+        let mut buf = Vec::new();
+        let (w, h, pts_sec) = self.next_frame_rgba_into(&mut buf)?;
+        Ok((w, h, buf, pts_sec))
+    }
+
+    /// Zero-reallocation variant of [`Self::next_frame_rgba`] that writes the decoded
+    /// RGBA8 pixels directly into caller-owned `buf` (reusing its allocation across frames).
+    /// Returns `(width, height, pts_sec)`.
+    pub fn next_frame_rgba_into(&mut self, buf: &mut Vec<u8>) -> Result<(u32, u32, f64)> {
         let meta = self.decode_next_raw()?;
         let out_w = if meta.out_width > 0 { meta.out_width } else { meta.width };
         let out_h = if meta.out_height > 0 { meta.out_height } else { meta.height };
-        let data = self.read_current_rgba(out_w, out_h)?;
-        Ok((out_w, out_h, data, meta.pts_sec))
+        self.read_current_rgba_into(out_w, out_h, buf)?;
+        Ok((out_w, out_h, meta.pts_sec))
     }
 
     fn decode_next_raw(&mut self) -> Result<WpeFrameMetaC> {
@@ -553,12 +566,25 @@ impl VideoDecoder {
     }
 
     fn read_current_rgba(&mut self, width: u32, height: u32) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.read_current_rgba_into(width, height, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn read_current_rgba_into(
+        &mut self,
+        width: u32,
+        height: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         let len = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| anyhow!("RGBA buffer size overflow for {width}x{height}"))?;
 
-        let mut buf = vec![0u8; len];
+        if buf.len() != len {
+            buf.resize(len, 0);
+        }
         let mut err_buf = [0 as c_char; 256];
 
         let rc = unsafe {
@@ -574,6 +600,6 @@ impl VideoDecoder {
             bail!("RGBA conversion failed: {}", c_err_to_string(&err_buf));
         }
 
-        Ok(buf)
+        Ok(())
     }
 }

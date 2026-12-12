@@ -51,15 +51,27 @@ pub struct MonitorBg {
 pub struct PerfConfig {
     /// Target FPS cap (default 60).
     pub fps: u32,
+    /// Whether the user explicitly passed `--fps` / `-f`.
+    pub user_set_fps: bool,
+    /// Target FPS cap while running on battery power (default 30; 0 = use `fps`).
+    pub battery_fps: u32,
+    /// Target FPS cap while OS Low Power Mode is active (default 15; 0 = pause).
+    pub low_power_fps: u32,
+    /// Enable automatic battery / Low Power Mode / thermal throttling (default true).
+    pub power_save: bool,
+    /// Pause wallpaper playback completely while on battery power (default false).
+    pub pause_on_battery: bool,
+    /// Pause wallpaper playback completely while OS Low Power Mode is active (default false).
+    pub pause_on_low_power: bool,
     /// Maximum internal render height for scenes (default 1440; keeps 4K scenes crisp without 4K fillrate burn).
     pub max_render_height: u32,
     /// Scale factor applied to heavy post-processing effect FBOs (blur/bloom/godrays) in (0.25..=1.0).
     pub effect_fbo_scale: f32,
     /// Enable static layer caching/baking (skip re-running static effect passes each frame).
     pub cache_static_layers: bool,
-    /// Pause rendering on a monitor when DPMS is off.
+    /// Pause rendering on a monitor when DPMS / display is off.
     pub dpms_pause: bool,
-    /// Pause rendering when an opaque fullscreen window covers the monitor (Hyprland IPC aware).
+    /// Pause rendering when an opaque fullscreen/maximized window covers the monitor.
     pub fullscreen_pause: bool,
     /// Target frame GPU budget in milliseconds before adaptive effect scaling kicks in (default 6.0ms).
     pub gpu_budget_ms: f32,
@@ -71,6 +83,12 @@ impl Default for PerfConfig {
     fn default() -> Self {
         Self {
             fps: 60,
+            user_set_fps: false,
+            battery_fps: 30,
+            low_power_fps: 15,
+            power_save: true,
+            pause_on_battery: false,
+            pause_on_low_power: false,
             max_render_height: 1440,
             effect_fbo_scale: 1.0,
             cache_static_layers: true,
@@ -96,6 +114,8 @@ pub struct CliArgs {
     pub disable_parallax: bool,
     pub perf: PerfConfig,
     pub list_properties: Option<String>,
+    /// Print connected display names/IDs and exit.
+    pub list_displays: bool,
     /// Headless render test: render <id> for N frames and save PNG to <out_path>.
     pub headless_render: Option<(String, PathBuf, u32)>,
     /// Batch verify all wallpapers in workshop dir.
@@ -121,6 +141,7 @@ impl Default for CliArgs {
             disable_parallax: false,
             perf: PerfConfig::default(),
             list_properties: None,
+            list_displays: false,
             headless_render: None,
             verify_all: false,
             stats_interval: None,
@@ -156,20 +177,32 @@ impl CliArgs {
             match a {
                 "--help" | "-h" => {
                     println!(
-                        "kabe: Wayland-native Wallpaper Engine renderer in Rust\n\
+                        "kabe: Native Wallpaper Engine renderer in Rust (Wayland & macOS)\n\
                          Compatible with linux-wallpaperengine CLI flags:\n\
-                         --screen-root <OUTPUT> --bg <ID|PATH> [--scaling fill|fit|stretch|default] [--clamp clamp|border|repeat]\n\
+                         --screen-root <OUTPUT> --bg <ID|PATH|VIDEO> [--scaling fill|fit|stretch|default] [--clamp clamp|border|repeat]\n\
                          --fps <N> --silent --volume <0-100> --noautomute --disable-particles --disable-mouse --disable-parallax\n\
-                         --no-fullscreen-pause --set-property <k=v> --list-properties <ID> --assets-dir <DIR>\n\
-                         Optimization & Testing flags:\n\
-                         --max-render-height <PX> --effect-scale <0.25..1.0> --no-static-cache --layer <background|top|overlay>\n\
-                         --headless-render <ID> <OUT.png> [FRAMES] --verify-all --stats <SEC>"
+                         --no-fullscreen-pause --set-property <k=v> --list-properties <ID> --list-displays --assets-dir <DIR>\n\
+                         Battery, Optimization & Testing flags:\n\
+                         --battery-fps <N> --pause-on-battery --pause-on-low-power --no-power-save\n\
+                         --max-render-height <PX> --effect-scale <0.25..1.0> --no-static-cache --layer <background|bottom|top|overlay>\n\
+                         --headless-render <ID|PATH> <OUT.png> [FRAMES] --verify-all --stats <SEC>"
                     );
                     std::process::exit(0);
                 }
                 "--fps" | "-f" => {
                     out.perf.fps = next(&mut i, a)?.parse().unwrap_or(60).max(1);
+                    out.perf.user_set_fps = true;
                 }
+                "--battery-fps" => {
+                    out.perf.battery_fps = next(&mut i, a)?.parse().unwrap_or(30);
+                }
+                "--low-power-fps" => {
+                    out.perf.low_power_fps = next(&mut i, a)?.parse().unwrap_or(15);
+                }
+                "--no-power-save" => out.perf.power_save = false,
+                "--pause-on-battery" => out.perf.pause_on_battery = true,
+                "--pause-on-low-power" => out.perf.pause_on_low_power = true,
+                "--list-displays" => out.list_displays = true,
                 "--silent" | "-s" => out.silent = true,
                 "--volume" => {
                     out.volume = next(&mut i, a)?.parse().unwrap_or(100).min(100);

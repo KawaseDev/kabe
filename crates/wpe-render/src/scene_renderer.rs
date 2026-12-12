@@ -286,10 +286,12 @@ uniform sampler2D g_Texture0;
 uniform vec2 u_UvScale;
 uniform vec2 u_UvOffset;
 uniform int u_ClipOutside;
+uniform int u_FlipY;
 uniform vec3 u_ClearColor;
 layout(location = 0) out vec4 fragColor;
 void main() {
-    vec2 uv = (v_Uv - 0.5) * u_UvScale + 0.5 + u_UvOffset;
+    vec2 base_uv = (u_FlipY != 0) ? vec2(v_Uv.x, 1.0 - v_Uv.y) : v_Uv;
+    vec2 uv = (base_uv - 0.5) * u_UvScale + 0.5 + u_UvOffset;
     if (u_ClipOutside != 0 && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) {
         fragColor = vec4(u_ClearColor, 1.0);
         return;
@@ -1050,6 +1052,8 @@ pub struct SceneRenderer {
     pointer_initialized: bool,
     parallax_pos: Vec2,
     dynamic_effect_scale: f32,
+    last_frame_skipped: bool,
+    has_timelines: bool,
     stats: RenderStats,
 
     // GPU infrastructure
@@ -1193,6 +1197,9 @@ impl SceneRenderer {
                 .map_err(|e| anyhow!("create empty VAO failed: {e}"))?
         };
 
+        #[cfg(target_os = "macos")]
+        let timer_queries: [Option<glow::Query>; 2] = [None, None];
+        #[cfg(not(target_os = "macos"))]
         let timer_queries = unsafe {
             [gl.create_query().ok(), gl.create_query().ok()]
         };
@@ -1647,6 +1654,25 @@ impl SceneRenderer {
 
         let default_dt = 1.0 / (perf.fps.max(1) as f32);
         let active_tex_mask = vec![false; tex_store.len()];
+        let has_timelines = scene.objects.iter().any(|obj| {
+            obj.origin.has_animation()
+                || obj.scale.has_animation()
+                || obj.angles.has_animation()
+                || obj.parallax_depth.has_animation()
+                || match &obj.kind {
+                    ObjectKind::Image(img) => {
+                        img.alpha.has_animation()
+                            || img.color.has_animation()
+                            || img.brightness.has_animation()
+                    }
+                    ObjectKind::Text(txt) => {
+                        txt.alpha.has_animation()
+                            || txt.color.has_animation()
+                            || txt.pointsize.has_animation()
+                    }
+                    _ => false,
+                }
+        });
 
         Ok(Self {
             gl,
@@ -1680,6 +1706,8 @@ impl SceneRenderer {
             pointer_initialized: false,
             parallax_pos: Vec2::ZERO,
             dynamic_effect_scale: 1.0,
+            last_frame_skipped: false,
+            has_timelines,
             stats: RenderStats {
                 shader_errors,
                 total_layers,
@@ -1813,6 +1841,7 @@ impl SceneRenderer {
         }
         self.pointer_norm = ptr;
 
+        let prev_parallax = self.parallax_pos;
         if self.parallax_enabled {
             let target =
                 (ptr - Vec2::splat(0.5)) * self.parallax_amount * self.parallax_mouse_influence;
@@ -1822,6 +1851,8 @@ impl SceneRenderer {
         } else {
             self.parallax_pos = Vec2::ZERO;
         }
+        let parallax_moved = (self.parallax_pos - prev_parallax).length_squared() > 1e-9;
+        let pointer_moved = (self.pointer_norm - self.prev_pointer_norm).length_squared() > 1e-9;
 
         // Snapshot audio spectrum (zero cost when disabled)
         let audio = self.audio_capture.snapshot();
@@ -1840,17 +1871,36 @@ impl SceneRenderer {
 
         // Visibility-gated animated texture updates (AFTER scripts & timelines update visible/alpha!):
         // Only decode/upload video & GIF textures actually referenced by currently visible layers!
-        self.update_visible_animated_textures(dt);
+        let animated_tex_updated = self.update_visible_animated_textures(dt);
 
-        // Begin non-blocking double-buffered OpenGL timer query
+        // Smart idle/static frame skipping: when the scene has settled and nothing visually
+        // changed this tick, skip ALL OpenGL draw calls and signal callers to skip presenting.
+        if self.can_skip_render_frame(parallax_moved, pointer_moved, animated_tex_updated) {
+            self.last_frame_skipped = true;
+            self.stats.draw_calls = 0;
+            self.stats.effect_passes = 0;
+            self.script_engine.state_mut().clear_dirty_flags();
+            return Ok(self.master_fbo.tex);
+        }
+        self.last_frame_skipped = false;
+
+        // Begin non-blocking double-buffered OpenGL timer query.
+        // On macOS (OpenGL-over-Metal), throttle timer queries to every 16 frames to avoid
+        // Metal command-buffer timestamp splitting while preserving adaptive GPU budget tracking.
         let q_cur = (self.frame_count % 2) as usize;
         let q_prev = 1 - q_cur;
         self.poll_timer_query(q_prev);
-        if let Some(q) = self.timer_queries[q_cur] {
-            unsafe {
-                self.gl.begin_query(glow::TIME_ELAPSED, q);
+        #[cfg(target_os = "macos")]
+        let sample_timer_this_frame = self.frame_count.is_multiple_of(16);
+        #[cfg(not(target_os = "macos"))]
+        let sample_timer_this_frame = true;
+        if sample_timer_this_frame {
+            if let Some(q) = self.timer_queries[q_cur] {
+                unsafe {
+                    self.gl.begin_query(glow::TIME_ELAPSED, q);
+                }
+                self.timer_query_started[q_cur] = true;
             }
-            self.timer_query_started[q_cur] = true;
         }
 
         // Reset per-frame telemetry
@@ -1932,7 +1982,7 @@ impl SceneRenderer {
         }
 
         // End timer query & adapt dynamic effect scale toward GPU budget
-        if self.timer_query_started[q_cur] {
+        if sample_timer_this_frame && self.timer_query_started[q_cur] {
             unsafe {
                 self.gl.end_query(glow::TIME_ELAPSED);
             }
@@ -1963,7 +2013,130 @@ impl SceneRenderer {
         Ok(self.master_fbo.tex)
     }
 
-    /// Blit the rendered master FBO texture to any monitor's backbuffer (`dst_w x dst_h`)
+    /// Whether the most recent `update_and_render` call skipped GPU work because the scene
+    /// was completely static/settled. Callers can skip blitting & compositor presentation too!
+    #[inline]
+    pub fn last_frame_skipped(&self) -> bool {
+        self.last_frame_skipped
+    }
+
+    /// Dynamically adjust power/battery rendering parameters (e.g. when unplugging AC or
+    /// entering Low Power Mode) without reloading the scene.
+    pub fn set_power_profile(&mut self, effect_fbo_scale: f32, gpu_budget_ms: f32) {
+        self.perf.effect_fbo_scale = effect_fbo_scale.clamp(0.25, 1.0);
+        self.perf.gpu_budget_ms = gpu_budget_ms.max(1.0);
+        if self.dynamic_effect_scale > self.perf.effect_fbo_scale {
+            self.dynamic_effect_scale = self.perf.effect_fbo_scale;
+        }
+    }
+
+    /// Returns `true` when it is provably safe to skip GPU rendering this frame without
+    /// missing any visual change (static/settled scenes or clock scenes between ticks).
+    fn can_skip_render_frame(
+        &self,
+        parallax_moved: bool,
+        pointer_moved: bool,
+        animated_tex_updated: bool,
+    ) -> bool {
+        if self.frame_count < 2
+            || self.shake_enabled
+            || self.has_timelines
+            || parallax_moved
+            || animated_tex_updated
+            || self.audio_capture.is_active()
+        {
+            return false;
+        }
+        let st = self.script_engine.state();
+        if st.layers.iter().any(|l| l.dirty.0 != 0) {
+            return false;
+        }
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if !layer.effective_visible {
+                continue;
+            }
+            let sl = st.layers.get(layer_idx);
+            let alpha = sl.map(|s| s.alpha).unwrap_or(1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
+            match &layer.payload {
+                LayerPayload::Group => {}
+                LayerPayload::Particle(_) => return false,
+                LayerPayload::Image(img) => {
+                    if img.puppet.is_some()
+                        || !img.animated_constants.is_empty()
+                        || img.program.deps.reads_time
+                        || img.program.deps.reads_frametime
+                        || (pointer_moved && img.program.deps.reads_pointer)
+                    {
+                        return false;
+                    }
+                    // Sprite-sheet frame animations advance on wall time.
+                    if let TexBinding::Asset(idx) = img.textures[0] {
+                        if !self.tex_store.get(idx).sprite_frames.is_empty() {
+                            return false;
+                        }
+                    }
+                    for (ei, eff) in img.effects.iter().enumerate() {
+                        let eff_vis = sl
+                            .and_then(|s| s.effects.get(ei))
+                            .map(|e| e.visible)
+                            .unwrap_or(eff.visible_default);
+                        if !eff_vis {
+                            continue;
+                        }
+                        if !eff.persistent_fbos.is_empty() {
+                            return false;
+                        }
+                        for pass in &eff.passes {
+                            if !pass.animated_constants.is_empty() {
+                                return false;
+                            }
+                            if let Some(ref prog) = pass.program {
+                                if prog.deps.reads_time
+                                    || prog.deps.reads_frametime
+                                    || (pointer_moved && prog.deps.reads_pointer)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                LayerPayload::Text(text_rt) => {
+                    for (ei, eff) in text_rt.effects.iter().enumerate() {
+                        let eff_vis = sl
+                            .and_then(|s| s.effects.get(ei))
+                            .map(|e| e.visible)
+                            .unwrap_or(eff.visible_default);
+                        if !eff_vis {
+                            continue;
+                        }
+                        if !eff.persistent_fbos.is_empty() {
+                            return false;
+                        }
+                        for pass in &eff.passes {
+                            if !pass.animated_constants.is_empty() {
+                                return false;
+                            }
+                            if let Some(ref prog) = pass.program {
+                                if prog.deps.reads_time
+                                    || prog.deps.reads_frametime
+                                    || (pointer_moved && prog.deps.reads_pointer)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Blit the rendered master FBO texture to the default backbuffer (`dst_w x dst_h`)
     /// in ONE single fullscreen triangle draw call with exact aspect scaling & clamp mode.
     pub fn blit_to_screen(
         &self,
@@ -1971,6 +2144,21 @@ impl SceneRenderer {
         dst_h: u32,
         scaling: ScalingMode,
         clamp: ClampMode,
+    ) {
+        self.blit_to_fbo(None, dst_w, dst_h, scaling, clamp, false);
+    }
+
+    /// Blit the rendered master FBO texture into any framebuffer (`None` = default backbuffer,
+    /// `Some(fbo)` = offscreen/IOSurface FBO) with optional vertical flip (`flip_y` for top-down
+    /// CoreAnimation `IOSurface` presentation on macOS).
+    pub fn blit_to_fbo(
+        &self,
+        target_fbo: Option<glow::Framebuffer>,
+        dst_w: u32,
+        dst_h: u32,
+        scaling: ScalingMode,
+        clamp: ClampMode,
+        flip_y: bool,
     ) {
         let dw = dst_w.max(1) as f32;
         let dh = dst_h.max(1) as f32;
@@ -2002,7 +2190,7 @@ impl SceneRenderer {
         };
 
         unsafe {
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             self.gl.viewport(0, 0, dst_w as i32, dst_h as i32);
             self.gl.disable(glow::BLEND);
             self.gl.disable(glow::DEPTH_TEST);
@@ -2028,12 +2216,17 @@ impl SceneRenderer {
                 },
             );
             self.builtin_blit
+                .set_i32(&self.gl, "u_FlipY", if flip_y { 1 } else { 0 });
+            self.builtin_blit
                 .set_vec3(&self.gl, "u_ClearColor", self.clear_color);
 
             self.gl.bind_vertex_array(Some(self.empty_vao));
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
             self.gl.bind_vertex_array(None);
             self.gl.bind_texture(glow::TEXTURE_2D, None);
+            if target_fbo.is_some() {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            }
         }
     }
 
@@ -2080,7 +2273,8 @@ impl SceneRenderer {
     /// Build a visibility mask of texture indices referenced by currently visible
     /// (`effective_visible && alpha > 0.001`) layers (base material + visible effect passes +
     /// particle emitters), and update ONLY those animated textures.
-    fn update_visible_animated_textures(&mut self, dt: f32) {
+    /// Returns `true` if any visible animated texture uploaded a new frame this tick.
+    fn update_visible_animated_textures(&mut self, dt: f32) -> bool {
         let tex_count = self.tex_store.len();
         self.active_tex_mask.resize(tex_count, false);
         self.active_tex_mask.fill(false);
@@ -2158,7 +2352,7 @@ impl SceneRenderer {
         }
 
         self.tex_store
-            .update_active(&self.gl, dt, &self.active_tex_mask);
+            .update_active(&self.gl, dt, &self.active_tex_mask)
     }
 
     // ------------------------------------------------------------------------
@@ -4212,10 +4406,13 @@ impl SceneRenderer {
 
     fn update_adaptive_budget(&mut self) {
         let budget = self.perf.gpu_budget_ms.max(1.0);
+        let max_scale = self.perf.effect_fbo_scale.clamp(0.25, 1.0);
         if self.stats.gpu_time_ms > budget {
-            self.dynamic_effect_scale = (self.dynamic_effect_scale * 0.97).max(0.5);
-        } else if self.stats.gpu_time_ms < budget * 0.65 && self.dynamic_effect_scale < 1.0 {
-            self.dynamic_effect_scale = (self.dynamic_effect_scale + 0.005).min(1.0);
+            self.dynamic_effect_scale = (self.dynamic_effect_scale * 0.97).max(0.5_f32.min(max_scale));
+        } else if self.stats.gpu_time_ms < budget * 0.65 && self.dynamic_effect_scale < max_scale {
+            self.dynamic_effect_scale = (self.dynamic_effect_scale + 0.005).min(max_scale);
+        } else if self.dynamic_effect_scale > max_scale {
+            self.dynamic_effect_scale = max_scale;
         }
     }
 }

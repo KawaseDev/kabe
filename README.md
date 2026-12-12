@@ -1,7 +1,5 @@
 <div align="center">
 
-![kabe banner](assets/social-preview.png)
-
 # kabe `壁`
 
 **Native Wallpaper Engine renderer in Rust for Linux (Wayland) and macOS**

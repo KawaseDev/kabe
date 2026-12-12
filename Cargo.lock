@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-cli"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "glow",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-core"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-formats"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-macos"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-particles"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-render"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-script"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-shader"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-video"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "wpe-wayland"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "anyhow",

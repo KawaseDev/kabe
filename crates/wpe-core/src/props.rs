@@ -43,7 +43,10 @@ impl UserPropValue {
             Self::Bool(b) => *b,
             Self::Float(f) => *f != 0.0,
             Self::Int(i) => *i != 0,
-            Self::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
+            Self::String(s) => {
+                let s = s.trim();
+                s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") || s.parse::<f32>().is_ok_and(|f| f != 0.0)
+            }
             Self::Color(c) => c.length_squared() > 0.0,
         }
     }
@@ -128,14 +131,11 @@ impl UserPropValue {
                 }
             }
             PropertyType::Combo => {
+                // scripts compare combo values as stored, so "1" stays a string
                 if let Some(i) = v.as_i64() {
                     Self::Int(i)
                 } else if let Some(s) = v.as_str() {
-                    if let Ok(i) = s.trim().parse::<i64>() {
-                        Self::Int(i)
-                    } else {
-                        Self::String(s.to_string())
-                    }
+                    Self::String(s.to_string())
                 } else if let Some(b) = v.as_bool() {
                     Self::Bool(b)
                 } else {
@@ -165,13 +165,7 @@ impl UserPropValue {
             }
             Some(PropertyType::Color) => Self::Color(parse_vec3(raw, Vec3::ONE)),
             Some(PropertyType::Slider) => Self::Float(raw.trim().parse().unwrap_or(0.0)),
-            Some(PropertyType::Combo) => {
-                if let Ok(i) = raw.trim().parse::<i64>() {
-                    Self::Int(i)
-                } else {
-                    Self::String(raw.to_string())
-                }
-            }
+            Some(PropertyType::Combo | PropertyType::TextInput | PropertyType::File) => Self::String(raw.to_string()),
             _ => {
                 let t = raw.trim();
                 if t.eq_ignore_ascii_case("true") {
@@ -221,7 +215,10 @@ impl UserProperties {
                     .get("value")
                     .map(|v| UserPropValue::from_json(&kind, v))
                     .unwrap_or_else(|| UserPropValue::String(String::new()));
-                out.values.insert(key.clone(), default_value.clone());
+                // headings in the settings panel, their value never reaches the wallpaper
+                if !matches!(kind, PropertyType::Text | PropertyType::Group) {
+                    out.values.insert(key.clone(), default_value.clone());
+                }
                 out.defs.insert(
                     key.clone(),
                     PropertyDef {
@@ -256,6 +253,9 @@ impl UserProperties {
                 .get(k)
                 .map(|d| d.kind.clone())
                 .unwrap_or(PropertyType::Unknown(String::new()));
+            if matches!(kind, PropertyType::Text | PropertyType::Group) {
+                continue;
+            }
             let parsed = UserPropValue::from_json(&kind, v);
             self.values.insert(k.clone(), parsed);
         }
@@ -264,6 +264,9 @@ impl UserProperties {
     pub fn apply_cli_overrides(&mut self, overrides: &[(String, String)]) {
         for (k, v) in overrides {
             let kind = self.defs.get(k).map(|d| &d.kind);
+            if matches!(kind, Some(PropertyType::Text | PropertyType::Group)) {
+                continue;
+            }
             let parsed = UserPropValue::from_override_str(kind, v);
             self.values.insert(k.clone(), parsed);
         }

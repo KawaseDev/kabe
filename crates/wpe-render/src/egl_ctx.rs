@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::{CStr, c_void};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -190,6 +191,8 @@ pub struct EglContext {
     context: egl::Context,
     fallback_pbuffer: Option<egl::Surface>,
     surfaceless: bool,
+    /// Bound window surface, `None` while surfaceless.
+    current: Cell<Option<egl::Surface>>,
     gl: Arc<glow::Context>,
     egl_create_image_khr: Option<EglCreateImageKhrFn>,
     egl_destroy_image_khr: Option<EglDestroyImageKhrFn>,
@@ -323,6 +326,7 @@ impl EglContext {
             context,
             fallback_pbuffer,
             surfaceless,
+            current: Cell::new(None),
             gl: Arc::new(gl),
             egl_create_image_khr,
             egl_destroy_image_khr,
@@ -345,6 +349,9 @@ impl EglContext {
 
     /// Destroy an EGL surface previously created with [`Self::create_window_surface`].
     pub fn destroy_surface(&self, surface: egl::Surface) -> Result<()> {
+        if self.current.get() == Some(surface) {
+            self.make_current(None)?;
+        }
         self.egl
             .destroy_surface(self.display, surface)
             .context("eglDestroySurface failed")
@@ -354,6 +361,10 @@ impl EglContext {
     /// Also sets `eglSwapInterval(0)` when binding a window surface so multi-monitor pacing
     /// is never blocked by EGL driver swap waits.
     pub fn make_current(&self, surface: Option<egl::Surface>) -> Result<()> {
+        // surfaceless is always bound again, another context may have been current in between
+        if surface.is_some() && self.current.get() == surface {
+            return Ok(());
+        }
         let target = match surface {
             Some(s) => Some(s),
             None if self.surfaceless => None,
@@ -362,6 +373,7 @@ impl EglContext {
         self.egl
             .make_current(self.display, target, target, Some(self.context))
             .context("eglMakeCurrent failed")?;
+        self.current.set(surface);
         if surface.is_some() {
             let _ = self.egl.swap_interval(self.display, 0);
         }
@@ -370,10 +382,14 @@ impl EglContext {
 
     /// Swap buffers for a window surface with zero-block swap interval (`0`).
     pub fn swap_buffers(&self, surface: egl::Surface) -> Result<()> {
-        let _ = self.egl.swap_interval(self.display, 0);
         self.egl
             .swap_buffers(self.display, surface)
             .context("eglSwapBuffers failed")
+    }
+
+    /// Block until the GPU is done, only for offline measuring.
+    pub fn finish(&self) {
+        unsafe { glow::HasContext::finish(&*self.gl) };
     }
 
     /// Access the shared OpenGL 4.5+ Core (`glow`) context.

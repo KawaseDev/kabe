@@ -82,6 +82,9 @@ pub struct ShaderMetadata {
     pub texture_combos: Vec<(usize, String)>,
     /// Texture slot (0..=8) -> default texture asset path (e.g. `"_rt_FullFrameBuffer"`).
     pub texture_defaults: Vec<(usize, String)>,
+    /// Combos for the channels of a texture (`"components"`), in channel order. A `.tex` flags
+    /// which channels are painted.
+    pub texture_components: Vec<(usize, Vec<String>)>,
 }
 
 static COMBO_COMMENT_RE: Lazy<Regex> =
@@ -339,6 +342,13 @@ pub fn parse_metadata(sources: &[&str]) -> ShaderMetadata {
 
                     // Texture slot combos & defaults (g_Texture0 .. g_Texture8)
                     if let Some(slot) = parse_texture_slot(&uniform_name) {
+                        if let Some(list) = val.get("components").and_then(|v| v.as_array()) {
+                            let combos = list
+                                .iter()
+                                .map(|c| c.get("combo").and_then(|v| v.as_str()).unwrap_or("").to_string())
+                                .collect();
+                            meta.texture_components.push((slot, combos));
+                        }
                         if let Some(ref c) = combo {
                             let entry = (slot, c.clone());
                             if !meta.texture_combos.contains(&entry) {

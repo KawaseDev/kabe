@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::{strip_bom, UserProperties};
+use crate::{sanitize_jsonc, UserProperties};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WallpaperKind {
@@ -18,6 +18,10 @@ pub struct ProjectInfo {
     pub id: String,
     pub title: String,
     pub kind: WallpaperKind,
+    /// True when the project is a Live2D model (`type: "live2d"`, `*.model3.json` file, or dir contains `*.model3.json`).
+    pub is_live2d: bool,
+    /// True when the project is a static image wallpaper (`type: "image"` or static image main file).
+    pub is_image: bool,
     /// The actual wallpaper root directory (for presets, this is the dependency wallpaper's dir).
     pub root_dir: PathBuf,
     /// Optional preset directory (for resolving custom `files/...` overrides in preset wallpapers!).
@@ -25,6 +29,31 @@ pub struct ProjectInfo {
     /// Main file (e.g. `scene.json` or `Midnight_HeavySnow.mp4`).
     pub file: String,
     pub properties: UserProperties,
+}
+
+fn dir_contains_model3_json(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".model3.json"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_static_image_file(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tga" | "tiff" | "tif" | "hdr")
+    )
 }
 
 impl ProjectInfo {
@@ -43,7 +72,7 @@ impl ProjectInfo {
         let proj_path = dir.join("project.json");
         let raw = std::fs::read_to_string(&proj_path)
             .with_context(|| format!("failed to read {}", proj_path.display()))?;
-        let json: Value = serde_json::from_str(strip_bom(&raw))
+        let json: Value = serde_json::from_str(&sanitize_jsonc(&raw))
             .with_context(|| format!("failed to parse {}", proj_path.display()))?;
 
         // Check if this is a Preset wallpaper (has "dependency" + "preset")!
@@ -87,12 +116,17 @@ impl ProjectInfo {
         let file = json
             .get("file")
             .and_then(|f| f.as_str())
-            .unwrap_or(if kind == WallpaperKind::Scene {
+            .unwrap_or(if kind == WallpaperKind::Scene && kind_str != "live2d" && kind_str != "image" {
                 "scene.json"
             } else {
                 ""
             })
             .to_string();
+
+        let is_live2d = kind_str == "live2d"
+            || file.to_ascii_lowercase().ends_with(".model3.json")
+            || dir_contains_model3_json(&dir);
+        let is_image = !is_live2d && (kind_str == "image" || is_static_image_file(&file));
 
         let mut properties = UserProperties::from_project_json(&json);
         properties.apply_cli_overrides(cli_overrides);
@@ -105,6 +139,8 @@ impl ProjectInfo {
                 .to_string(),
             title,
             kind,
+            is_live2d,
+            is_image,
             root_dir: dir,
             preset_dir: None,
             file,

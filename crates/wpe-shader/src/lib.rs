@@ -1,5 +1,7 @@
 pub mod analyzer;
 pub mod cache;
+mod hlsl;
+mod macros;
 pub mod metadata;
 pub mod preprocessor;
 pub mod transpiler;
@@ -12,4 +14,4 @@ pub use preprocessor::{
     build_macro_table, expand_includes_for_metadata, extract_pair_metadata, normalize_source,
     preprocess_stage, resolve_include, PreprocessedStage,
 };
-pub use transpiler::{transpile, transpile_cached, ShaderInput, TranspiledShader};
+pub use transpiler::{transpile, transpile_cached, ShaderInput, TranspiledShader, FRAGMENT_COPY_PREFIX};

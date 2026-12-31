@@ -21,4 +21,5 @@ khronos-egl.workspace = true
 libloading.workspace = true
 libc.workspace = true
 image.workspace = true
-rusttype.workspace = true
+mocari.workspace = true
+symphonia.workspace = true

@@ -11,18 +11,18 @@ use glow::HasContext;
 use serde_json::Value as JsonValue;
 use tracing::{debug, info, warn};
 use wpe_core::{
-    AssetResolver, ClampMode, PerfConfig, ProjectInfo, ScalingMode, UserProperties,
+    AssetBytes, AssetResolver, ClampMode, PerfConfig, ProjectInfo, ScalingMode, UserProperties,
     normalize_asset_path,
 };
 use wpe_formats::{
     DynamicVal, EffectData, EffectPass, ImageObject, MaterialData, MaterialPass, MdlFile,
     ModelData, ObjectEffect, ObjectKind, ParticleDef, SceneData, SceneObject, ShaderValue, TexFile,
-    TexFormat, TextObject, VFLAG_BLEND_WEIGHTS,
+    TexFormat, TexLayout, TextObject, VFLAG_BLEND_WEIGHTS,
 };
-use wpe_particles::{ParticleSystem, ParticleVertex, ResolvedInstanceOverride};
+use wpe_particles::UpdateContext;
 use wpe_script::{
-    ScriptAnimLayerState, ScriptEffectState, ScriptEngine, ScriptLayerState, ScriptSceneState,
-    ScriptTarget, ScriptTexAnimState, ScriptValue,
+    MediaInfo, MediaThumbnail, ScriptAnimLayerState, ScriptEffectState, ScriptEngine, ScriptLayerState,
+    ScriptSceneState, ScriptTarget, ScriptTexAnimState, ScriptValue,
 };
 use wpe_shader::{
     ShaderDiskCache, ShaderInput, extract_pair_metadata, transpile_cached,
@@ -32,11 +32,28 @@ use crate::audio::{AudioCapture, AudioSpectrum};
 use crate::egl_ctx::EglDmaBufImporter;
 use crate::fbo_pool::{Fbo, FboPool, compute_effect_fbo_size};
 use crate::gpu_tex::GpuTexture;
+use crate::media_art::MediaCover;
+use crate::mpris::{MprisMonitor, MprisSnapshot};
+use crate::script_storage;
 use crate::shader_gl::{
     ATTR_BLEND_INDICES, ATTR_BLEND_WEIGHTS, ATTR_COLOR, ATTR_EXTRA_VEC4, ATTR_NORMAL,
     ATTR_POSITION, ATTR_TANGENT, ATTR_TEXCOORD, GlProgram, ProgramCache,
 };
-use crate::text::TextRenderer;
+use crate::sound::{SceneSoundPlayer, SoundLayerSpec, SoundPlaybackMode};
+use crate::tex_loader::TexLoader;
+use crate::text::{TextRenderer, TextStyle};
+
+mod budget;
+mod compose;
+mod lights;
+mod motion;
+mod particles;
+mod puppet;
+mod scripts;
+mod video_control;
+mod view;
+
+pub use motion::SceneMotion;
 
 // ============================================================================
 // Public configuration & telemetry structs
@@ -57,6 +74,7 @@ pub enum CursorEventKind {
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub silent: bool,
+    pub volume: f32,
     pub disable_particles: bool,
     pub disable_mouse: bool,
     pub disable_parallax: bool,
@@ -70,6 +88,7 @@ impl Default for RenderOptions {
     fn default() -> Self {
         Self {
             silent: false,
+            volume: 1.0,
             disable_particles: false,
             disable_mouse: false,
             disable_parallax: false,
@@ -116,7 +135,8 @@ void main() {
 }
 "#;
 
-const BUILTIN_QUAD_FRAG: &str = r#"#version 450 core
+const BUILTIN_QUAD_FRAG: &str = concat!(
+    r#"#version 450 core
 in vec2 v_TexCoord;
 uniform sampler2D g_Texture0;
 uniform sampler2D g_Texture4;
@@ -126,34 +146,9 @@ uniform int u_BlendMode;
 uniform vec2 u_ScreenInv;
 layout(location = 0) out vec4 fragColor;
 
-float _bf_overlay(float base, float blend) {
-    return (base < 0.5) ? (2.0 * base * blend) : (1.0 - 2.0 * (1.0 - base) * (1.0 - blend));
-}
-float _bf_softlight(float base, float blend) {
-    return (blend < 0.5)
-        ? (2.0 * base * blend + base * base * (1.0 - 2.0 * blend))
-        : (sqrt(max(base, 0.0)) * (2.0 * blend - 1.0) + 2.0 * base * (1.0 - blend));
-}
-vec3 _apply_blend(int mode, vec3 a, vec3 b, float o) {
-    if (mode == 1) return mix(a, min(a, b), o);
-    if (mode == 2) return mix(a, a * b, o);
-    if (mode == 4 || mode == 20) return mix(a, max(a + b - vec3(1.0), vec3(0.0)), o);
-    if (mode == 5) return min(a, b);
-    if (mode == 6) return mix(a, max(a, b), o);
-    if (mode == 7) return mix(a, vec3(1.0) - (vec3(1.0) - a) * (vec3(1.0) - b), o);
-    if (mode == 8) return mix(a, min(a / max(vec3(1.0) - b, vec3(0.0001)), vec3(1.0)), o);
-    if (mode == 9) return mix(a, min(a + b, vec3(1.0)), o);
-    if (mode == 10) return max(a, b);
-    if (mode == 11) return mix(a, vec3(_bf_overlay(a.r, b.r), _bf_overlay(a.g, b.g), _bf_overlay(a.b, b.b)), o);
-    if (mode == 12) return mix(a, vec3(_bf_softlight(a.r, b.r), _bf_softlight(a.g, b.g), _bf_softlight(a.b, b.b)), o);
-    if (mode == 13) return mix(a, vec3(_bf_overlay(b.r, a.r), _bf_overlay(b.g, a.g), _bf_overlay(b.b, a.b)), o);
-    if (mode == 18) return mix(a, abs(a - b), o);
-    if (mode == 19) return mix(a, a + b - 2.0 * a * b, o);
-    if (mode == 31) return a + b * o;
-    if (mode == 32) return mix(a, a + a * b, o);
-    return mix(a, b, o);
-}
-
+"#,
+    include_str!("scene_renderer/blend_modes.glsl"),
+    r#"
 void main() {
     vec4 c = texture(g_Texture0, v_TexCoord);
     if (u_TexFormat == 8 || u_TexFormat == 10) {
@@ -170,105 +165,8 @@ void main() {
         fragColor = c;
     }
 }
-"#;
-
-const BUILTIN_PARTICLE_VERT: &str = r#"#version 450 core
-in vec3 a_Position;
-in vec4 a_TexCoordVec4;
-in vec4 a_Color;
-in vec4 a_TexCoordVec4C1;
-uniform mat4 g_ModelViewProjectionMatrix;
-uniform vec4 u_Model2x2;
-uniform float g_RefractAmount;
-out vec2 v_TexCoord;
-out vec4 v_Color;
-out vec3 v_ScreenCoord;
-out vec4 v_ScreenTangents;
-void main() {
-    vec4 clipPos = g_ModelViewProjectionMatrix * vec4(a_Position, 1.0);
-    gl_Position = clipPos;
-    v_TexCoord = a_TexCoordVec4.xy;
-    v_Color = a_Color;
-    v_ScreenCoord = clipPos.xyw;
-
-    mat2 m2 = mat2(u_Model2x2.xy, u_Model2x2.zw);
-    vec2 sRight = m2 * a_TexCoordVec4C1.xy;
-    vec2 sUp = m2 * a_TexCoordVec4C1.zw;
-    float rLen = length(sRight);
-    float uLen = length(sUp);
-    sRight = (rLen > 1e-5) ? (sRight / rLen) : vec2(1.0, 0.0);
-    sUp = (uLen > 1e-5) ? (sUp / uLen) : vec2(0.0, 1.0);
-    v_ScreenTangents = vec4(sRight.x, sUp.x, sRight.y, sUp.y) * g_RefractAmount;
-}
-"#;
-
-const BUILTIN_PARTICLE_FRAG: &str = r#"#version 450 core
-in vec2 v_TexCoord;
-in vec4 v_Color;
-in vec3 v_ScreenCoord;
-in vec4 v_ScreenTangents;
-uniform sampler2D g_Texture0;
-uniform sampler2D g_Texture1;
-uniform sampler2D g_Texture3;
-uniform float g_Overbright;
-uniform int u_TexFormat;
-uniform int u_Tex1Format;
-uniform int u_Refract;
-uniform int u_NormalMap;
-uniform vec2 u_NormalUvScale;
-uniform int u_Cutout;
-uniform float g_CutoutStart;
-uniform float g_CutoutEnd;
-uniform float g_CutoutOpacity;
-layout(location = 0) out vec4 fragColor;
-
-vec4 decompressNormalWithMask(vec4 n, int fmt) {
-    if ((fmt >= 3 && fmt <= 7) || fmt == 12) {
-        n.xw = n.wx;
-        n.xy = n.xy * 2.0 - vec2(0.965, 1.0);
-    } else if (fmt == 8 || fmt == 10) {
-        n.xy = n.gr * 2.0 - 1.0;
-        n.a = 1.0;
-    } else {
-        n.xw = n.wx;
-        n.xy = n.xy * 2.0 - 1.0;
-    }
-    n.z = sqrt(clamp(1.0 - n.x * n.x - n.y * n.y, 0.0, 1.0));
-    return n;
-}
-
-void main() {
-    vec4 s = texture(g_Texture0, v_TexCoord);
-    if (u_TexFormat == 8 || u_TexFormat == 10) {
-        s = s.rrrg;
-    } else if (u_TexFormat == 9 || u_TexFormat == 11) {
-        s = vec4(1.0, 1.0, 1.0, s.r);
-    }
-    vec4 c = v_Color * s;
-    if (u_Refract != 0) {
-        vec2 screenRefractionOffset = vec2(0.0);
-        if (u_NormalMap != 0) {
-            vec4 normal = decompressNormalWithMask(
-                texture(g_Texture1, v_TexCoord * u_NormalUvScale),
-                u_Tex1Format
-            );
-            screenRefractionOffset = v_ScreenTangents.xy * normal.x + v_ScreenTangents.zw * normal.y;
-            screenRefractionOffset.y = -screenRefractionOffset.y;
-            screenRefractionOffset *= normal.a * v_Color.a;
-        }
-        float w = (abs(v_ScreenCoord.z) > 1e-5) ? v_ScreenCoord.z : 1.0;
-        vec2 refractTexCoord = (v_ScreenCoord.xy / w) * 0.5 + 0.5 + screenRefractionOffset;
-        refractTexCoord = clamp(refractTexCoord, vec2(0.001), vec2(0.999));
-        c.rgb *= texture(g_Texture3, refractTexCoord).rgb;
-    }
-    c.rgb *= g_Overbright;
-    if (u_Cutout != 0) {
-        c.a = smoothstep(g_CutoutStart, g_CutoutEnd, c.a) * g_CutoutOpacity;
-    }
-    if (c.a <= 0.001) discard;
-    fragColor = c;
-}
-"#;
+"#
+);
 
 const BUILTIN_BLIT_VERT: &str = r#"#version 450 core
 out vec2 v_Uv;
@@ -299,16 +197,26 @@ void main() {
 }
 "#;
 
+// The three bloom passes are ports of the stock `downsample_quarter_bloom`,
+// `downsample_eighth_blur_v` / `blur_h_bloom` and `combine` shaders.
 const BUILTIN_BLOOM_THRESH_FRAG: &str = r#"#version 450 core
 in vec2 v_Uv;
 uniform sampler2D g_Texture0;
-uniform float u_Threshold;
+uniform vec2 g_TexelSize;
+uniform float g_BloomStrength;
+uniform float g_BloomThreshold;
+uniform vec3 g_BloomTint;
 layout(location = 0) out vec4 fragColor;
 void main() {
-    vec3 c = texture(g_Texture0, v_Uv).rgb;
-    float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    float soft = smoothstep(u_Threshold * 0.85, u_Threshold + 0.25, lum);
-    fragColor = vec4(c * soft, 1.0);
+    vec3 albedo = texture(g_Texture0, v_Uv - g_TexelSize).rgb
+        + texture(g_Texture0, v_Uv + g_TexelSize).rgb
+        + texture(g_Texture0, v_Uv + vec2(-g_TexelSize.x, g_TexelSize.y)).rgb
+        + texture(g_Texture0, v_Uv + vec2(g_TexelSize.x, -g_TexelSize.y)).rgb;
+    albedo *= 0.25;
+    float scale = max(max(albedo.x, albedo.y), albedo.z);
+    albedo *= clamp(scale - g_BloomThreshold, 0.0, 1.0);
+    albedo = albedo * 2.0 - dot(vec3(0.2989, 0.5870, 0.1140), albedo);
+    fragColor = vec4(max(vec3(0.0), albedo * g_BloomStrength * g_BloomTint), 1.0);
 }
 "#;
 
@@ -317,12 +225,13 @@ in vec2 v_Uv;
 uniform sampler2D g_Texture0;
 uniform vec2 u_TexelDir;
 layout(location = 0) out vec4 fragColor;
+const float W[7] = float[](0.171834, 0.156756, 0.119007, 0.075189, 0.039533, 0.017298, 0.006299);
 void main() {
-    vec3 sum = texture(g_Texture0, v_Uv).rgb * 0.227027;
-    sum += texture(g_Texture0, v_Uv + u_TexelDir * 1.384615).rgb * 0.316216;
-    sum += texture(g_Texture0, v_Uv - u_TexelDir * 1.384615).rgb * 0.316216;
-    sum += texture(g_Texture0, v_Uv + u_TexelDir * 3.230769).rgb * 0.070270;
-    sum += texture(g_Texture0, v_Uv - u_TexelDir * 3.230769).rgb * 0.070270;
+    vec3 sum = texture(g_Texture0, v_Uv).rgb * W[0];
+    for (int i = 1; i < 7; i++) {
+        sum += (texture(g_Texture0, v_Uv + u_TexelDir * i).rgb
+            + texture(g_Texture0, v_Uv - u_TexelDir * i).rgb) * W[i];
+    }
     fragColor = vec4(sum, 1.0);
 }
 "#;
@@ -330,11 +239,9 @@ void main() {
 const BUILTIN_BLOOM_COMBINE_FRAG: &str = r#"#version 450 core
 in vec2 v_Uv;
 uniform sampler2D g_Texture0;
-uniform vec3 u_TintStrength;
 layout(location = 0) out vec4 fragColor;
 void main() {
-    vec3 b = texture(g_Texture0, v_Uv).rgb * u_TintStrength;
-    fragColor = vec4(b, 0.0);
+    fragColor = vec4(texture(g_Texture0, v_Uv).rgb, 0.0);
 }
 "#;
 
@@ -364,13 +271,21 @@ enum BlendMode {
     Normal,
     Translucent,
     Additive,
+    Multiply,
+    Screen,
+    Lighten,
+    Darken,
 }
 
 impl BlendMode {
     fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "translucent" | "alpha" | "alphablend" => Self::Translucent,
-            "additive" | "add" => Self::Additive,
+            "additive" | "add" | "additivelight" => Self::Additive,
+            "multiply" | "multiplicative" => Self::Multiply,
+            "screen" => Self::Screen,
+            "lighten" | "max" => Self::Lighten,
+            "darken" | "min" => Self::Darken,
             _ => Self::Normal,
         }
     }
@@ -379,10 +294,12 @@ impl BlendMode {
         unsafe {
             match self {
                 Self::Normal => {
+                    gl.blend_equation(glow::FUNC_ADD);
                     gl.disable(glow::BLEND);
                 }
                 Self::Translucent => {
                     gl.enable(glow::BLEND);
+                    gl.blend_equation(glow::FUNC_ADD);
                     gl.blend_func_separate(
                         glow::SRC_ALPHA,
                         glow::ONE_MINUS_SRC_ALPHA,
@@ -392,6 +309,37 @@ impl BlendMode {
                 }
                 Self::Additive => {
                     gl.enable(glow::BLEND);
+                    gl.blend_equation(glow::FUNC_ADD);
+                    gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE, glow::ZERO, glow::ONE);
+                }
+                Self::Multiply => {
+                    gl.enable(glow::BLEND);
+                    gl.blend_equation(glow::FUNC_ADD);
+                    gl.blend_func_separate(
+                        glow::DST_COLOR,
+                        glow::ONE_MINUS_SRC_ALPHA,
+                        glow::ZERO,
+                        glow::ONE,
+                    );
+                }
+                Self::Screen => {
+                    gl.enable(glow::BLEND);
+                    gl.blend_equation(glow::FUNC_ADD);
+                    gl.blend_func_separate(
+                        glow::ONE,
+                        glow::ONE_MINUS_SRC_COLOR,
+                        glow::ZERO,
+                        glow::ONE,
+                    );
+                }
+                Self::Lighten => {
+                    gl.enable(glow::BLEND);
+                    gl.blend_equation_separate(glow::MAX, glow::FUNC_ADD);
+                    gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE, glow::ZERO, glow::ONE);
+                }
+                Self::Darken => {
+                    gl.enable(glow::BLEND);
+                    gl.blend_equation_separate(glow::MIN, glow::FUNC_ADD);
                     gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE, glow::ZERO, glow::ONE);
                 }
             }
@@ -415,8 +363,23 @@ struct TexStore {
     transparent: usize,
     black: usize,
     flat_normal: usize,
+    soft_radial_glow: usize,
     dmabuf_importer: Option<EglDmaBufImporter>,
     max_video_size: Option<(u32, u32)>,
+    /// Texture indices bound to `$mediaThumbnail` / `$mediaPreviousThumbnail`.
+    media_slots: AHashMap<usize, MediaSlot>,
+    /// Video textures scripts control, by texture index.
+    video_controls: AHashMap<usize, video_control::VideoControl>,
+    media_cover: Option<GpuTexture>,
+    media_previous_cover: Option<GpuTexture>,
+    /// Only set while a scene is loading.
+    loader: Option<TexLoader>,
+}
+
+/// Album cover slot, shows the material's own texture while there is no cover.
+struct MediaSlot {
+    previous: bool,
+    placeholder: Option<usize>,
 }
 
 impl TexStore {
@@ -429,16 +392,66 @@ impl TexStore {
         let trans_tex = GpuTexture::create_solid_rgba(gl, [0, 0, 0, 0])?;
         let black_tex = GpuTexture::create_solid_rgba(gl, [0, 0, 0, 255])?;
         let flat_tex = GpuTexture::create_solid_rgba(gl, [128, 128, 255, 255])?;
+        let glow_tex = create_soft_radial_glow(gl)?;
         Ok(Self {
-            textures: vec![white_tex, trans_tex, black_tex, flat_tex],
+            textures: vec![white_tex, trans_tex, black_tex, flat_tex, glow_tex],
             by_key: AHashMap::new(),
             white: 0,
             transparent: 1,
             black: 2,
             flat_normal: 3,
+            soft_radial_glow: 4,
             dmabuf_importer,
             max_video_size,
+            media_slots: AHashMap::new(),
+            video_controls: AHashMap::new(),
+            media_cover: None,
+            media_previous_cover: None,
+            loader: None,
         })
+    }
+
+    fn add_media_slot(
+        &mut self,
+        gl: &glow::Context,
+        previous: bool,
+        placeholder: Option<usize>,
+    ) -> Option<usize> {
+        let idx = self.textures.len();
+        self.textures.push(GpuTexture::create_solid_rgba(gl, [0, 0, 0, 0]).ok()?);
+        self.media_slots.insert(idx, MediaSlot { previous, placeholder });
+        Some(idx)
+    }
+
+    fn set_media_cover(&mut self, gl: &glow::Context, cover: Option<&MediaCover>) {
+        let next = cover.and_then(|c| {
+            GpuTexture::from_cover(gl, c)
+                .map_err(|e| warn!(error = %e, "failed uploading album cover"))
+                .ok()
+        });
+        if let Some(old) = std::mem::replace(&mut self.media_cover, next)
+            && let Some(mut older) = self.media_previous_cover.replace(old)
+        {
+            older.destroy(gl);
+        }
+    }
+
+    /// Whether `idx` is an album cover slot that has a cover right now.
+    fn shows_cover(&self, idx: usize) -> bool {
+        self.media_slots.get(&idx).is_some_and(|slot| {
+            if slot.previous { self.media_previous_cover.is_some() } else { self.media_cover.is_some() }
+        })
+    }
+
+    /// Lets an animated placeholder play whenever the slot showing it is visible.
+    fn mark_media_placeholders(&self, active_mask: &mut [bool]) {
+        for (idx, slot) in &self.media_slots {
+            if active_mask[*idx]
+                && let Some(p) = slot.placeholder
+            {
+                active_mask[p] = true;
+            }
+        }
     }
 
     fn len(&self) -> usize {
@@ -453,7 +466,9 @@ impl TexStore {
         name: &str,
         prefer_vaapi: bool,
     ) -> Option<usize> {
-        let trimmed = name.trim();
+        // Preserve meaningful leading/trailing spaces in Workshop filenames (only strip CR/LF/TAB)
+        let cleaned = name.trim_matches(|ch| matches!(ch, '\r' | '\n' | '\t'));
+        let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             return None;
         }
@@ -468,41 +483,47 @@ impl TexStore {
             return Some(self.flat_normal);
         }
 
-        let norm = normalize_asset_path(trimmed);
+        let norm = normalize_asset_path(cleaned);
+        let norm_trimmed = normalize_asset_path(trimmed);
         let cache_key = format!("asset:{}", norm.to_ascii_lowercase());
         if let Some(&idx) = self.by_key.get(&cache_key) {
             return Some(idx);
         }
 
-        let mut candidates = Vec::with_capacity(8);
-        if norm.to_ascii_lowercase().ends_with(".tex") {
-            candidates.push(norm.clone());
-        } else {
-            candidates.push(format!("{norm}.tex"));
-            candidates.push(format!("materials/{norm}.tex"));
-            candidates.push(format!("textures/{norm}.tex"));
-            candidates.push(norm.clone());
-            candidates.push(format!("materials/{norm}"));
-        }
-        if let Some(ed) = effect_dir {
-            candidates.push(format!("{ed}/materials/{norm}.tex"));
-            candidates.push(format!("{ed}/{norm}.tex"));
+        let mut candidates = Vec::with_capacity(12);
+        let mut push_variants = |n: &str| {
+            if n.to_ascii_lowercase().ends_with(".tex") {
+                candidates.push(n.to_string());
+            } else {
+                candidates.push(format!("{n}.tex"));
+                candidates.push(format!("materials/{n}.tex"));
+                candidates.push(format!("textures/{n}.tex"));
+                candidates.push(n.to_string());
+                candidates.push(format!("materials/{n}"));
+            }
+            if let Some(ed) = effect_dir {
+                candidates.push(format!("{ed}/materials/{n}.tex"));
+                candidates.push(format!("{ed}/{n}.tex"));
+            }
+        };
+        push_variants(&norm);
+        if norm_trimmed != norm {
+            push_variants(&norm_trimmed);
         }
 
+        self.upload_decoded(gl, false);
         for cand in &candidates {
-            if let Ok(bytes) = resolver.read_bytes(cand) {
-                match TexFile::parse(&bytes) {
-                    Ok(tex_file) => match GpuTexture::upload_tex_file(
-                        gl,
-                        &tex_file,
-                        prefer_vaapi,
-                        self.dmabuf_importer.clone(),
-                        self.max_video_size,
-                    ) {
-                        Ok(gpu_tex) => {
-                            let idx = self.textures.len();
-                            self.textures.push(gpu_tex);
+            if let Ok(bytes) = resolver.open_asset(cand) {
+                let file_key = format!("file:{}:{}", bytes.file.display(), bytes.range.start);
+                if let Some(&idx) = self.by_key.get(&file_key) {
+                    self.by_key.insert(cache_key, idx);
+                    return Some(idx);
+                }
+                match TexLayout::parse(&bytes) {
+                    Ok(layout) => match self.add_tex(gl, layout, bytes, prefer_vaapi) {
+                        Ok(idx) => {
                             self.by_key.insert(cache_key, idx);
+                            self.by_key.insert(file_key, idx);
                             return Some(idx);
                         }
                         Err(e) => {
@@ -527,6 +548,50 @@ impl TexStore {
 
         debug!(asset = %name, "texture asset not found");
         None
+    }
+
+    fn add_tex(
+        &mut self,
+        gl: &glow::Context,
+        layout: TexLayout,
+        bytes: AssetBytes,
+        prefer_vaapi: bool,
+    ) -> Result<usize> {
+        let idx = self.textures.len();
+        if layout.is_video {
+            let importer = self.dmabuf_importer.clone();
+            self.textures.push(GpuTexture::from_video_layout(
+                gl, &layout, &bytes, prefer_vaapi, importer, self.max_video_size,
+            )?);
+            return Ok(idx);
+        }
+        let loader = match &mut self.loader {
+            Some(loader) => loader,
+            none => none.insert(TexLoader::start()?),
+        };
+        self.textures.push(GpuTexture::pending(self.textures[self.transparent].tex, &layout));
+        loader.submit(idx, layout, bytes);
+        Ok(idx)
+    }
+
+    /// Uploads textures the background threads are done with, all of them with `wait`.
+    fn upload_decoded(&mut self, gl: &glow::Context, wait: bool) {
+        let Some(loader) = &mut self.loader else {
+            return;
+        };
+        while let Some((idx, decoded)) = loader.next_decoded(wait) {
+            let uploaded = decoded.and_then(|file| GpuTexture::upload_tex_file(gl, &file, false, None, None));
+            match uploaded.or_else(|e| {
+                warn!(error = %e, "failed loading TEX");
+                GpuTexture::create_solid_rgba(gl, [0, 0, 0, 0])
+            }) {
+                Ok(tex) => self.textures[idx] = tex,
+                Err(e) => warn!(error = %e, "failed creating fallback texture"),
+            }
+        }
+        if wait {
+            self.loader = None;
+        }
     }
 
     fn load_external(
@@ -563,11 +628,15 @@ impl TexStore {
     /// and release idle hidden video decoders back to lazy state after 2s of invisibility.
     fn update_active(&mut self, gl: &glow::Context, dt: f32, active_mask: &[bool]) -> bool {
         let mut any = false;
+        for (tex, _) in self.textures.iter_mut().zip(active_mask).filter(|(_, active)| **active) {
+            tex.prepare();
+        }
         for (idx, tex) in self.textures.iter_mut().enumerate() {
             if active_mask.get(idx).copied().unwrap_or(false) {
-                if tex.update(gl, dt) {
-                    any = true;
-                }
+                any |= match self.video_controls.get_mut(&idx) {
+                    Some(control) => control.update(tex, gl, dt),
+                    None => tex.update(gl, dt),
+                };
             } else {
                 tex.tick_inactive(gl, dt);
             }
@@ -580,14 +649,63 @@ impl TexStore {
     }
 
     fn get(&self, idx: usize) -> &GpuTexture {
-        self.textures.get(idx).unwrap_or(&self.textures[self.white])
+        if let Some(slot) = self.media_slots.get(&idx) {
+            let cover = if slot.previous { &self.media_previous_cover } else { &self.media_cover };
+            return cover
+                .as_ref()
+                .unwrap_or_else(|| &self.textures[slot.placeholder.unwrap_or(self.transparent)]);
+        }
+        self.textures.get(idx).unwrap_or(&self.textures[self.transparent])
     }
 
     fn destroy_all(&mut self, gl: &glow::Context) {
-        for mut tex in self.textures.drain(..) {
+        let covers = [self.media_cover.take(), self.media_previous_cover.take()];
+        for mut tex in self.textures.drain(..).chain(covers.into_iter().flatten()) {
             tex.destroy(gl);
         }
     }
+}
+
+fn create_soft_radial_glow(gl: &glow::Context) -> Result<GpuTexture> {
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let dx = (x as f32 + 0.5) / 32.0 - 1.0;
+            let dy = (y as f32 + 0.5) / 32.0 - 1.0;
+            let d2 = dx * dx + dy * dy;
+            let a = if d2 >= 1.0 {
+                0.0
+            } else {
+                (-d2 * 3.2).exp() * (1.0 - d2)
+            };
+            let idx = (y * 64 + x) * 4;
+            rgba[idx] = 255;
+            rgba[idx + 1] = 255;
+            rgba[idx + 2] = 255;
+            rgba[idx + 3] = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    let tf = TexFile {
+        format: TexFormat::Rgba8888,
+        flags: wpe_formats::TexFlags::CLAMP_UVS,
+        tex_width: 64,
+        tex_height: 64,
+        img_width: 64,
+        img_height: 64,
+        unk0: 0,
+        container_version: 3,
+        free_image_format: 0,
+        payload: wpe_formats::TexPayload::Rgba8 {
+            width: 64,
+            height: 64,
+            data: rgba,
+        },
+        extra_pages: Vec::new(),
+        sprite_frames: Vec::new(),
+        gif_width: 64,
+        gif_height: 64,
+    };
+    GpuTexture::upload_tex_file(gl, &tf, false, None, None)
 }
 
 fn upload_animated_image_direct(
@@ -611,6 +729,7 @@ fn upload_animated_image_direct(
             height: h,
             data: img.frames[0].rgba.clone(),
         },
+        extra_pages: Vec::new(),
         sprite_frames: Vec::new(),
         gif_width: w,
         gif_height: h,
@@ -685,6 +804,8 @@ struct PuppetMeshGpu {
     ibo: glow::Buffer,
     index_count: i32,
     cpu_skinned_pos: Vec<[f32; 3]>,
+    bone_alphas: Vec<f32>,
+    blend_weights: Vec<f32>,
 }
 
 impl PuppetMeshGpu {
@@ -761,6 +882,7 @@ impl PuppetMeshGpu {
         };
 
         let index_count = mdl.indices.len() as i32;
+        let bone_count = mdl.bones.len();
         Ok(Self {
             mdl,
             vao,
@@ -769,6 +891,8 @@ impl PuppetMeshGpu {
             ibo,
             index_count,
             cpu_skinned_pos: positions,
+            bone_alphas: vec![1.0; bone_count],
+            blend_weights: Vec::new(),
         })
     }
 
@@ -820,6 +944,7 @@ struct CompiledEffectPass {
     target: Option<String>,
     program: Option<Rc<GlProgram>>,
     blending: BlendMode,
+    alpha_writing_disabled: bool,
     textures: [TexBinding; 9],
     constants: AHashMap<String, ShaderValue>,
     animated_constants: Vec<(String, DynamicVal<ShaderValue>)>,
@@ -849,10 +974,16 @@ impl CompiledEffect {
 }
 
 struct ImageLayerRuntime {
+    solid_layer: bool,
+    has_user_texture: bool,
     size: Vec2,
     alignment: String,
     fullscreen: bool,
     passthrough: bool,
+    copy_background: bool,
+    alpha_writing_disabled: bool,
+    is_sprite: bool,
+    camera_relative: bool,
     color_blend_mode: i32,
     brightness_default: f32,
     blending: BlendMode,
@@ -862,6 +993,7 @@ struct ImageLayerRuntime {
     constants: AHashMap<String, ShaderValue>,
     animated_constants: Vec<(String, DynamicVal<ShaderValue>)>,
     puppet: Option<PuppetMeshGpu>,
+    puppet_composite: Option<puppet::PuppetComposite>,
     effects: Vec<CompiledEffect>,
     bake_once: bool,
     baked_fbo: Option<Fbo>,
@@ -872,121 +1004,11 @@ struct ImageLayerRuntime {
     uses_composite_fbo: bool,
 }
 
-struct ParticleEmitterRuntime {
-    system: ParticleSystem,
-    blending: BlendMode,
-    tex_idx: usize,
-    normal_tex_idx: Option<usize>,
-    sprite_uv_rects: Vec<(f32, f32, f32, f32)>,
-    overbright: f32,
-    refract: bool,
-    refract_amount: f32,
-    cutout: bool,
-    cutout_start: f32,
-    cutout_end: f32,
-    cutout_opacity: f32,
-    local_offset: Vec3,
-    local_scale: Vec3,
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
-    ibo: glow::Buffer,
-    vbo_cap_bytes: usize,
-    ibo_cap_bytes: usize,
-    verts_scratch: Vec<ParticleVertex>,
-    indices_scratch: Vec<u32>,
-}
-
-impl ParticleEmitterRuntime {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        gl: &glow::Context,
-        system: ParticleSystem,
-        blending: BlendMode,
-        tex_idx: usize,
-        normal_tex_idx: Option<usize>,
-        sprite_uv_rects: Vec<(f32, f32, f32, f32)>,
-        overbright: f32,
-        refract: bool,
-        refract_amount: f32,
-        cutout: bool,
-        cutout_start: f32,
-        cutout_end: f32,
-        cutout_opacity: f32,
-        local_offset: Vec3,
-        local_scale: Vec3,
-    ) -> Result<Self> {
-        let (vao, vbo, ibo) = unsafe {
-            let vao = gl
-                .create_vertex_array()
-                .map_err(|e| anyhow!("create particle VAO failed: {e}"))?;
-            let vbo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("create particle VBO failed: {e}"))?;
-            let ibo = gl
-                .create_buffer()
-                .map_err(|e| anyhow!("create particle IBO failed: {e}"))?;
-
-            let stride = std::mem::size_of::<ParticleVertex>() as i32;
-            gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.enable_vertex_attrib_array(ATTR_POSITION);
-            gl.vertex_attrib_pointer_f32(ATTR_POSITION, 3, glow::FLOAT, false, stride, 0);
-            gl.enable_vertex_attrib_array(ATTR_TEXCOORD);
-            gl.vertex_attrib_pointer_f32(ATTR_TEXCOORD, 4, glow::FLOAT, false, stride, 12);
-            gl.enable_vertex_attrib_array(ATTR_COLOR);
-            gl.vertex_attrib_pointer_f32(ATTR_COLOR, 4, glow::FLOAT, false, stride, 28);
-            gl.enable_vertex_attrib_array(ATTR_EXTRA_VEC4);
-            gl.vertex_attrib_pointer_f32(ATTR_EXTRA_VEC4, 4, glow::FLOAT, false, stride, 44);
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
-            gl.bind_vertex_array(None);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
-            (vao, vbo, ibo)
-        };
-
-        let init_cap = system.capacity().min(2048);
-        Ok(Self {
-            system,
-            blending,
-            tex_idx,
-            normal_tex_idx,
-            sprite_uv_rects,
-            overbright,
-            refract,
-            refract_amount,
-            cutout,
-            cutout_start,
-            cutout_end,
-            cutout_opacity,
-            local_offset,
-            local_scale,
-            vao,
-            vbo,
-            ibo,
-            vbo_cap_bytes: 0,
-            ibo_cap_bytes: 0,
-            verts_scratch: Vec::with_capacity(init_cap * 4),
-            indices_scratch: Vec::with_capacity(init_cap * 6),
-        })
-    }
-
-    fn destroy(&self, gl: &glow::Context) {
-        unsafe {
-            gl.delete_vertex_array(self.vao);
-            gl.delete_buffer(self.vbo);
-            gl.delete_buffer(self.ibo);
-        }
-    }
-}
-
 struct TextLayerRuntime {
     renderer: TextRenderer,
-    pointsize_default: f32,
-    size: Vec2,
-    padding: Vec2,
-    limit_width: bool,
-    opaque_bg: bool,
-    bg_color: Vec3,
+    font: String,
+    style: TextStyle,
+    color_blend_mode: i32,
     brightness_default: f32,
     effects: Vec<CompiledEffect>,
     bake_once: bool,
@@ -995,9 +1017,37 @@ struct TextLayerRuntime {
 
 enum LayerPayload {
     Image(ImageLayerRuntime),
-    Particle(Vec<ParticleEmitterRuntime>),
+    Particle(Option<particles::ParticleLayer>),
     Text(TextLayerRuntime),
     Group,
+}
+
+impl LayerPayload {
+    fn destroy(&mut self, gl: &glow::Context) {
+        match self {
+            Self::Image(img) => {
+                if let Some(ref puppet) = img.puppet {
+                    puppet.destroy(gl);
+                }
+                if let Some(fbo) = img.baked_fbo.take() {
+                    fbo.destroy(gl);
+                }
+                for eff in &mut img.effects {
+                    eff.destroy(gl);
+                }
+            }
+            Self::Text(t) => {
+                t.renderer.destroy(gl);
+                if let Some(fbo) = t.baked_fbo.take() {
+                    fbo.destroy(gl);
+                }
+                for eff in &mut t.effects {
+                    eff.destroy(gl);
+                }
+            }
+            Self::Particle(_) | Self::Group => {}
+        }
+    }
 }
 
 struct RuntimeLayer {
@@ -1047,6 +1097,7 @@ pub struct SceneRenderer {
     pointer_norm: Vec2,
     prev_pointer_norm: Vec2,
     pointer_left_down: bool,
+    pointer_left_clicked: bool,
     pointer_initialized: bool,
     parallax_pos: Vec2,
     dynamic_effect_scale: f32,
@@ -1058,10 +1109,14 @@ pub struct SceneRenderer {
     bg_copy_fbo: Option<Fbo>,
     scene_composite_fbos: AHashMap<String, Fbo>,
     composite_capture_targets: AHashMap<usize, Vec<String>>,
+    /// Composition layer each layer is drawn into, `None` for the scene itself.
+    compose_group: Vec<Option<usize>>,
+    /// Children of the composition layer being drawn right now.
+    compose_source: Option<Fbo>,
     tex_store: TexStore,
     program_cache: ProgramCache,
     builtin_quad: GlProgram,
-    builtin_particle: GlProgram,
+    particle_gpu: particles::ParticleGpu,
     builtin_blit: GlProgram,
     builtin_bloom_thresh: GlProgram,
     builtin_bloom_blur: GlProgram,
@@ -1077,14 +1132,24 @@ pub struct SceneRenderer {
     timer_queries: [Option<glow::Query>; 2],
     timer_query_started: [bool; 2],
 
-    // Scene layers, scripts, audio
+    // Scene layers, scripts, audio, media
     layers: Vec<RuntimeLayer>,
     topo_order: Vec<usize>,
     script_engine: ScriptEngine,
+    loader: scripts::LayerLoader,
+    storage_saved_at: f32,
+    cursor_inside: AHashSet<usize>,
+    cursor_pressed: AHashSet<usize>,
     audio_capture: AudioCapture,
+    sound_player: Option<SceneSoundPlayer>,
+    mpris_monitor: Option<MprisMonitor>,
+    last_mpris_rev: u64,
+    media: MprisSnapshot,
     bone_scratch: Vec<f32>,
     draw_order_scratch: Vec<usize>,
     active_tex_mask: Vec<bool>,
+    motion: motion::MotionState,
+    effect_budget: budget::EffectBudget,
 }
 
 impl SceneRenderer {
@@ -1124,7 +1189,7 @@ impl SceneRenderer {
             perf.max_render_height,
         );
         let clear_color = scene.general.clear_color.resolve(props);
-        let bloom_enabled = scene.general.bloom.resolve(props);
+        let bloom_enabled = !perf.disable_bloom && scene.general.bloom.resolve(props);
         let bloom_strength = scene.general.bloom_strength.resolve(props);
         let bloom_threshold = scene.general.bloom_threshold.resolve(props);
         let bloom_tint = scene.general.bloom_tint.resolve(props);
@@ -1139,8 +1204,7 @@ impl SceneRenderer {
 
         // Built-in core shaders & geometry
         let builtin_quad = GlProgram::compile_builtin(&gl, BUILTIN_QUAD_VERT, BUILTIN_QUAD_FRAG)?;
-        let builtin_particle =
-            GlProgram::compile_builtin(&gl, BUILTIN_PARTICLE_VERT, BUILTIN_PARTICLE_FRAG)?;
+        let particle_gpu = particles::ParticleGpu::new(&gl)?;
         let builtin_blit = GlProgram::compile_builtin(&gl, BUILTIN_BLIT_VERT, BUILTIN_BLIT_FRAG)?;
         let builtin_bloom_thresh =
             GlProgram::compile_builtin(&gl, BUILTIN_BLIT_VERT, BUILTIN_BLOOM_THRESH_FRAG)?;
@@ -1239,7 +1303,6 @@ impl SceneRenderer {
                 visible,
                 alpha: 1.0,
                 origin,
-                original_origin: origin,
                 scale,
                 angles,
                 size: Vec2::ZERO,
@@ -1250,7 +1313,7 @@ impl SceneRenderer {
                 ..Default::default()
             };
 
-            let payload = match &obj.kind {
+            let mut payload = match &obj.kind {
                 ObjectKind::Image(img) => {
                     let img_rt = load_image_layer(
                         &gl,
@@ -1303,6 +1366,7 @@ impl SceneRenderer {
                                 additive: al.additive,
                                 loop_mode,
                                 ended_triggered: false,
+                                remove_at_end: false,
                             });
                         }
                     }
@@ -1331,6 +1395,7 @@ impl SceneRenderer {
                         sl.effects.push(ScriptEffectState {
                             name: eff.name.clone(),
                             visible: eff.visible_default,
+                            pass_count: eff.passes.len(),
                             uniforms: AHashMap::new(),
                         });
                     }
@@ -1338,21 +1403,20 @@ impl SceneRenderer {
                     LayerPayload::Image(img_rt)
                 }
                 ObjectKind::Particle(pobj) => {
-                    let emitters = if opts.disable_particles {
-                        Vec::new()
-                    } else {
-                        load_particle_layer(
-                            &gl,
-                            resolver,
-                            props,
-                            &perf,
-                            &mut tex_store,
-                            pobj,
-                            opts.prefer_vaapi,
-                            &mut scene_uses_audio,
-                        )
+                    let loader = particles::ParticleLoader {
+                        gl: &gl,
+                        resolver,
+                        props,
+                        perf: &perf,
+                        effect_index: &effect_index,
+                        disk_cache: &disk_cache,
+                        tex_store: &mut tex_store,
+                        program_cache: &mut program_cache,
+                        prefer_vaapi: opts.prefer_vaapi,
+                        shader_errors: &mut shader_errors,
+                        uses_audio: &mut scene_uses_audio,
                     };
-                    LayerPayload::Particle(emitters)
+                    LayerPayload::Particle(if opts.disable_particles { None } else { loader.load(pobj) })
                 }
                 ObjectKind::Text(tobj) => {
                     let text_rt = load_text_layer(
@@ -1365,7 +1429,6 @@ impl SceneRenderer {
                         &mut program_cache,
                         &fallback_quad_rc,
                         tobj,
-                        Vec2::new(scale.x, scale.y),
                         opts.prefer_vaapi,
                         &mut shader_errors,
                         &mut scene_uses_audio,
@@ -1373,17 +1436,13 @@ impl SceneRenderer {
                     sl.text = tobj.text.resolve(props);
                     sl.color = tobj.color.resolve(props);
                     sl.alpha = tobj.alpha.resolve(props);
-                    sl.size = if text_rt.size.x > 0.0 && text_rt.size.y > 0.0 {
-                        text_rt.size
-                    } else {
-                        Vec2::new(text_rt.renderer.width as f32, text_rt.renderer.height as f32)
-                    };
                     sl.horizontal_align = tobj.horizontal_align.clone();
                     sl.vertical_align = tobj.vertical_align.clone();
                     for eff in &text_rt.effects {
                         sl.effects.push(ScriptEffectState {
                             name: eff.name.clone(),
                             visible: eff.visible_default,
+                            pass_count: eff.passes.len(),
                             uniforms: AHashMap::new(),
                         });
                     }
@@ -1391,6 +1450,10 @@ impl SceneRenderer {
                 }
                 ObjectKind::Sound(_) | ObjectKind::Group => LayerPayload::Group,
             };
+            scripts::init_layer_state(&mut sl, obj, &payload, props);
+            if let LayerPayload::Text(t) = &mut payload {
+                scripts::init_text(&gl, t, &mut sl);
+            }
 
             script_layers.push(sl);
             layers.push(RuntimeLayer {
@@ -1405,28 +1468,46 @@ impl SceneRenderer {
         // Build topological evaluation order (parents always before children, cycle-safe).
         let topo_order = build_topo_order(&layers);
 
+        let needle = b"getVideoTexture";
+        if scene_bytes.windows(needle.len()).any(|w| w == needle) {
+            Self::init_video_states(&layers, &mut script_layers, &mut tex_store);
+        }
+
         // Initialize SceneScript engine & register all scripts from scene.json
         let mut script_state = ScriptSceneState {
             canvas_size: Vec2::new(ortho_w, ortho_h),
+            screen_size: Vec2::new(render_w.max(1) as f32, render_h.max(1) as f32),
             layers: script_layers,
+            scene_props: scripts::scene_props(&scene, props),
+            local_storage: script_storage::load(&project.id),
             ..Default::default()
         };
+        let needle = b"getInitialLayerConfig";
+        if scene_bytes.windows(needle.len()).any(|w| w == needle) {
+            script_state.initial_configs = scripts::initial_configs(&scene_bytes);
+        }
         script_state.set_user_properties(props);
 
         let mut script_engine = ScriptEngine::new(&resolver.assets_dir, script_state)?;
-        register_scene_scripts(&mut script_engine, &scene.objects, props, &mut scene_uses_audio);
+        let mut scene_uses_media = false;
+        register_scene_scripts(&mut script_engine, &scene.objects, props, &mut scene_uses_audio, &mut scene_uses_media);
+        if let Some(sb) = &scene.general.zoom.script {
+            let zoom = ScriptValue::Float(scene.general.zoom.resolve(props));
+            script_engine.register_script(ScriptTarget::SceneProp("zoom".into()), &sb.source, &sb.properties, zoom);
+        }
         script_engine.init_all();
         script_engine.apply_all_user_properties();
-        // Dispatch initial PLAYBACK_STOPPED so media-only widgets hide cleanly when no music is playing.
-        script_engine.dispatch_media_playback_changed(0);
+        script_engine.apply_general_settings();
 
         // Discover cross-layer `_rt_imageLayerComposite_<id>_a/b` targets referenced by any effect/material.
         let mut composite_capture_targets: AHashMap<usize, Vec<String>> = AHashMap::new();
         {
-            let mut register_composite_ref = |binding: &TexBinding| {
+            let mut register_composite_ref = |reader: usize, binding: &TexBinding| {
                 if let TexBinding::NamedFbo(name) = binding
                     && let Some(src_id) = parse_layer_composite_id(name)
                     && let Some(&src_idx) = id_to_idx.get(&src_id)
+                    // its own composite is what an effect already gets as `previous`
+                    && src_idx != reader
                 {
                     let list = composite_capture_targets.entry(src_idx).or_default();
                     if !list.iter().any(|n| n == name) {
@@ -1434,16 +1515,16 @@ impl SceneRenderer {
                     }
                 }
             };
-            for layer in &layers {
+            for (idx, layer) in layers.iter().enumerate() {
                 match &layer.payload {
                     LayerPayload::Image(img_rt) => {
                         for b in &img_rt.textures {
-                            register_composite_ref(b);
+                            register_composite_ref(idx, b);
                         }
                         for eff in &img_rt.effects {
                             for pass in &eff.passes {
                                 for b in &pass.textures {
-                                    register_composite_ref(b);
+                                    register_composite_ref(idx, b);
                                 }
                             }
                         }
@@ -1452,7 +1533,7 @@ impl SceneRenderer {
                         for eff in &text_rt.effects {
                             for pass in &eff.passes {
                                 for b in &pass.textures {
-                                    register_composite_ref(b);
+                                    register_composite_ref(idx, b);
                                 }
                             }
                         }
@@ -1548,7 +1629,7 @@ impl SceneRenderer {
                             && !obj_has_anim
                             && !has_img_anim
                             && img_rt.animated_constants.is_empty()
-                            && img_rt.puppet.is_none()
+                            && (img_rt.puppet.is_none() || img_rt.puppet_composite.is_some())
                             && !img_rt.has_animated_tex
                             && !img_rt.passthrough
                             && !img_rt.has_blendmode_screen_read
@@ -1629,6 +1710,52 @@ impl SceneRenderer {
         }
 
         let audio_capture = AudioCapture::new(!opts.silent && scene_uses_audio);
+
+        // Load ambient `kind=Sound` layers into SceneSoundPlayer (graceful no-op if silent or no sounds)
+        let mut sound_specs = Vec::new();
+        for (idx, obj) in scene.objects.iter().enumerate() {
+            let visible = obj.visible.resolve(props);
+            if let ObjectKind::Sound(sobj) = &obj.kind
+                && (visible || script_engine.script_count() > 0)
+                && !sobj.sounds.is_empty()
+            {
+                let mut tracks = Vec::new();
+                for sf in &sobj.sounds {
+                    if let Ok(bytes) = resolver.read_bytes(sf) {
+                        tracks.push(bytes);
+                    }
+                }
+                if !tracks.is_empty() {
+                    sound_specs.push(SoundLayerSpec {
+                        layer: idx,
+                        name: obj.name.clone(),
+                        tracks,
+                        mode: SoundPlaybackMode::parse_str(Some(&sobj.playback_mode)),
+                        volume: sobj.volume.resolve(props).clamp(0.0, 2.0),
+                        start_silent: sobj.start_silent || !visible,
+                    });
+                }
+            }
+        }
+        let sound_player = if !sound_specs.is_empty() {
+            let p = SceneSoundPlayer::start(sound_specs, opts.volume.clamp(0.0, 1.0), opts.silent);
+            Some(p)
+        } else {
+            None
+        };
+
+        // Start MPRIS media monitor lazily ONLY when the scene listens to media events or shows covers
+        let mpris_monitor = if scene_uses_media || !tex_store.media_slots.is_empty() {
+            let monitor = MprisMonitor::start();
+            // WE replays the current state after init, but a stopped playback state is never sent
+            script_engine.dispatch_media_status(monitor.is_active());
+            script_engine.dispatch_media_properties(&MediaInfo::default());
+            script_engine.dispatch_media_thumbnail(&MediaThumbnail::default());
+            Some(monitor)
+        } else {
+            None
+        };
+
         let total_layers = layers.len();
 
         info!(
@@ -1641,12 +1768,21 @@ impl SceneRenderer {
             scripts = script_engine.script_count(),
             shader_errors,
             audio = audio_capture.is_active(),
+            sounds = sound_player.as_ref().map(|p| p.active_layer_count()).unwrap_or(0),
+            mpris = mpris_monitor.as_ref().map(|m| m.is_active()).unwrap_or(false),
             load_ms = format!("{:.1}", load_start.elapsed().as_secs_f64() * 1000.0),
             "SceneRenderer loaded"
         );
 
         let default_dt = 1.0 / (perf.fps.max(1) as f32);
+        tex_store.upload_decoded(&gl, true);
         let active_tex_mask = vec![false; tex_store.len()];
+        let motion = motion::MotionState::new(
+            &layers,
+            &composite_capture_targets,
+            parallax_enabled || script_engine.script_count() > 0,
+        );
+        let effect_budget = budget::EffectBudget::new(perf.gpu_budget_ms, perf.fps);
 
         Ok(Self {
             gl,
@@ -1677,8 +1813,9 @@ impl SceneRenderer {
             pointer_norm: Vec2::splat(0.5),
             prev_pointer_norm: Vec2::splat(0.5),
             pointer_left_down: false,
+            pointer_left_clicked: false,
             pointer_initialized: false,
-            parallax_pos: Vec2::ZERO,
+            parallax_pos: Vec2::splat(0.5),
             dynamic_effect_scale: 1.0,
             stats: RenderStats {
                 shader_errors,
@@ -1691,10 +1828,12 @@ impl SceneRenderer {
             bg_copy_fbo: None,
             scene_composite_fbos: AHashMap::new(),
             composite_capture_targets,
+            compose_group: Vec::new(),
+            compose_source: None,
             tex_store,
             program_cache,
             builtin_quad,
-            builtin_particle,
+            particle_gpu,
             builtin_blit,
             builtin_bloom_thresh,
             builtin_bloom_blur,
@@ -1712,10 +1851,26 @@ impl SceneRenderer {
             layers,
             topo_order,
             script_engine,
+            loader: scripts::LayerLoader {
+                project: project.clone(),
+                resolver: resolver.clone(),
+                effect_index,
+                disk_cache,
+                fallback_quad: fallback_quad_rc,
+            },
+            storage_saved_at: 0.0,
+            cursor_inside: AHashSet::new(),
+            cursor_pressed: AHashSet::new(),
             audio_capture,
+            sound_player,
+            mpris_monitor,
+            last_mpris_rev: 0,
+            media: MprisSnapshot::default(),
             bone_scratch: Vec::with_capacity(128 * 12),
             draw_order_scratch: Vec::with_capacity(total_layers),
             active_tex_mask,
+            motion,
+            effect_budget,
         })
     }
 
@@ -1753,6 +1908,26 @@ impl SceneRenderer {
         self.script_engine.state_mut().cursor_left_down = left_down;
     }
 
+    /// Whether the scene plays sounds of its own.
+    pub fn has_sound(&self) -> bool {
+        self.sound_player.is_some()
+    }
+
+    /// Pause or resume ambient scene sound playback and audio capture (e.g. during fullscreen pause).
+    pub fn set_audio_paused(&mut self, paused: bool) {
+        self.audio_capture.set_paused(paused);
+        if let Some(ref mut p) = self.sound_player {
+            p.set_paused(paused);
+        }
+    }
+
+    /// Mute or unmute ambient scene sound playback (e.g. when another app outputs audio).
+    pub fn set_audio_muted(&mut self, muted: bool) {
+        if let Some(ref mut p) = self.sound_player {
+            p.set_muted(muted || self.opts.silent);
+        }
+    }
+
     /// Dispatch a pointer event (`Down`, `Up`, `Move`, `Click`, `Enter`, `Leave`) in scene world
     /// coordinates (`0..ortho_w`, `0..ortho_h`, Y-up) into all SceneScripts (e.g. draggable windows).
     pub fn dispatch_cursor_event(&mut self, kind: CursorEventKind, world_pos: Vec2) {
@@ -1762,7 +1937,11 @@ impl SceneRenderer {
         match kind {
             CursorEventKind::Down => {
                 self.pointer_left_down = true;
+                self.pointer_left_clicked = true;
                 self.script_engine.state_mut().cursor_left_down = true;
+            }
+            CursorEventKind::Click => {
+                self.pointer_left_clicked = true;
             }
             CursorEventKind::Up => {
                 self.pointer_left_down = false;
@@ -1770,27 +1949,19 @@ impl SceneRenderer {
             }
             _ => {}
         }
-        let hook = match kind {
-            CursorEventKind::Down => "cursorDown",
-            CursorEventKind::Up => "cursorUp",
-            CursorEventKind::Move => "cursorMove",
-            CursorEventKind::Click => "cursorClick",
-            CursorEventKind::Enter => "cursorEnter",
-            CursorEventKind::Leave => "cursorLeave",
-        };
-        self.script_engine
-            .dispatch_cursor_event(hook, None, world_pos);
+        self.dispatch_layer_cursor_event(kind, world_pos);
     }
 
     /// Update simulation (scripts, animations, animated textures, particles, parallax) and
     /// render the entire scene ONCE into the master FBO, returning its color texture.
     pub fn update_and_render(&mut self, dt: f32, pointer_norm: Vec2) -> Result<glow::Texture> {
         let wall_start = Instant::now();
-        let dt = if dt.is_finite() {
+        let raw_dt = if dt.is_finite() {
             dt.clamp(0.0, 0.1)
         } else {
             1.0 / 60.0
         };
+        let dt = raw_dt * self.perf.playback_speed.clamp(0.25, 2.0);
         self.runtime_sec += dt;
         self.last_dt = if dt > 1e-4 {
             dt.clamp(1.0 / 240.0, 1.0 / 15.0)
@@ -1812,41 +1983,64 @@ impl SceneRenderer {
             self.prev_pointer_norm = self.pointer_norm;
         }
         self.pointer_norm = ptr;
+        if self.frame_count == 0 {
+            // the first script update already reads world and bone transforms
+            self.evaluate_scene_graph(0.0, Vec2::ZERO, &AudioSpectrum::default());
+        }
 
         if self.parallax_enabled {
-            let target =
-                (ptr - Vec2::splat(0.5)) * self.parallax_amount * self.parallax_mouse_influence;
+            let target = self.parallax_target();
             let delay = self.parallax_delay.max(0.01);
             let alpha = (dt / delay).clamp(0.0, 1.0);
             self.parallax_pos = self.parallax_pos.lerp(target, alpha);
+            // the easing never quite arrives, end it once the rest is far below a pixel
+            if (target - self.parallax_pos).length() * self.ortho_w * self.parallax_amount < 0.05 {
+                self.parallax_pos = target;
+            }
         } else {
-            self.parallax_pos = Vec2::ZERO;
+            self.parallax_pos = Vec2::splat(0.5);
         }
 
         // Snapshot audio spectrum (zero cost when disabled)
         let audio = self.audio_capture.snapshot();
-        let audio_avg = audio.average_level();
+
+        self.poll_media();
 
         // Advance SceneScripts (timers, animation layers, update() hooks)
         let cursor_world = Vec2::new(ptr.x * self.ortho_w, (1.0 - ptr.y) * self.ortho_h);
-        self.script_engine
-            .update_frame(dt, self.runtime_sec, cursor_world, &audio.left_16, &audio.right_16);
-
-        // Evaluate property timeline keyframe animations at current runtime
-        self.apply_timeline_animations();
+        self.script_engine.set_cursor_screen_position(ptr);
+        self.script_engine.begin_frame(dt, self.runtime_sec, cursor_world);
+        self.apply_timelines();
+        self.script_engine.run_scripts([
+            (&audio.left_16, &audio.right_16),
+            (&audio.left_32, &audio.right_32),
+            (&audio.left_64, &audio.right_64),
+        ]);
+        self.apply_script_changes();
+        self.sync_video_controls();
+        self.save_script_storage();
 
         // Evaluate parent->child world transforms, puppet bone worlds, and visibility
-        self.evaluate_scene_graph(dt, cursor_world, audio_avg);
+        self.evaluate_scene_graph(dt, cursor_world, &audio);
 
         // Visibility-gated animated texture updates (AFTER scripts & timelines update visible/alpha!):
         // Only decode/upload video & GIF textures actually referenced by currently visible layers!
-        self.update_visible_animated_textures(dt);
+        let textures_changed = self.update_visible_animated_textures(dt);
+
+        if !self.frame_differs(&audio, textures_changed) {
+            self.script_engine.state_mut().clear_dirty_flags();
+            self.pointer_left_clicked = false;
+            return Ok(self.master_fbo.tex);
+        }
 
         // Begin non-blocking double-buffered OpenGL timer query
         let q_cur = (self.frame_count % 2) as usize;
         let q_prev = 1 - q_cur;
         self.poll_timer_query(q_prev);
-        if let Some(q) = self.timer_queries[q_cur] {
+        self.poll_timer_query(q_cur);
+        // a query the GPU has not finished yet is left alone, restarting it would drop its result
+        let time_frame = !self.timer_query_started[q_cur];
+        if let Some(q) = self.timer_queries[q_cur].filter(|_| time_frame) {
             unsafe {
                 self.gl.begin_query(glow::TIME_ELAPSED, q);
             }
@@ -1859,6 +2053,7 @@ impl SceneRenderer {
         self.stats.baked_static_layers = 0;
         self.stats.active_particles = 0;
         self.stats.visible_layers = 0;
+        self.upload_particles();
 
         // Bind & clear master scene FBO
         unsafe {
@@ -1894,36 +2089,18 @@ impl SceneRenderer {
 
         // Compute base camera view-projection matrix (with optional zoom & camera shake)
         let base_vp = self.compute_camera_vp();
+        let (camera_center, _) = self.camera_view();
+
+        // scripts create and reparent layers, so this cant be settled at load
+        compose::compose_groups(&self.layers, &mut self.compose_group);
 
         // Render all visible layers in order
         let draw_count = self.draw_order_scratch.len();
         for di in 0..draw_count {
             let layer_idx = self.draw_order_scratch[di];
-            if !self.layers[layer_idx].effective_visible {
-                continue;
+            if self.compose_group[layer_idx].is_none() {
+                self.draw_layer_tree(layer_idx, base_vp, camera_center, &audio);
             }
-            self.stats.visible_layers += 1;
-
-            // Compute per-layer parallax-adjusted VP matrix
-            let parallax_depth = self
-                .script_engine
-                .state()
-                .layers
-                .get(layer_idx)
-                .map(|l| l.parallax_depth)
-                .unwrap_or(Vec2::ONE);
-            let layer_vp = if self.parallax_enabled && parallax_depth.length_squared() > 1e-6 {
-                let shift = Vec3::new(
-                    self.parallax_pos.x * parallax_depth.x * self.ortho_w * 0.04,
-                    -self.parallax_pos.y * parallax_depth.y * self.ortho_h * 0.04,
-                    0.0,
-                );
-                base_vp * Mat4::from_translation(shift)
-            } else {
-                base_vp
-            };
-
-            self.render_single_layer(layer_idx, layer_vp, &audio);
         }
 
         // Optional lightweight quarter-res Bloom post-process
@@ -1932,7 +2109,7 @@ impl SceneRenderer {
         }
 
         // End timer query & adapt dynamic effect scale toward GPU budget
-        if self.timer_query_started[q_cur] {
+        if time_frame && self.timer_query_started[q_cur] {
             unsafe {
                 self.gl.end_query(glow::TIME_ELAPSED);
             }
@@ -1945,8 +2122,6 @@ impl SceneRenderer {
                 self.stats.gpu_time_ms * 0.8 + wall_ms * 0.2
             };
         }
-        self.update_adaptive_budget();
-
         // Periodically garbage-collect unused pooled FBOs
         if self.frame_count.is_multiple_of(120) {
             self.fbo_pool.gc_unused(&self.gl, 180);
@@ -1954,6 +2129,7 @@ impl SceneRenderer {
         self.stats.fbo_pool_count = self.fbo_pool.pooled_count();
         self.stats.dynamic_effect_scale = self.dynamic_effect_scale;
         self.script_engine.state_mut().clear_dirty_flags();
+        self.pointer_left_clicked = false;
         self.frame_count += 1;
 
         unsafe {
@@ -2077,10 +2253,72 @@ impl SceneRenderer {
         self.stats
     }
 
+    fn solid_shows_user_texture(&self, layer_idx: usize) -> bool {
+        let LayerPayload::Image(ref img) = self.layers[layer_idx].payload else {
+            return false;
+        };
+        let cover = match img.textures[0] {
+            TexBinding::Asset(idx) => self.tex_store.shows_cover(idx),
+            _ => false,
+        };
+        img.solid_layer && (img.has_user_texture || cover)
+    }
+
+    /// Pushes media session changes into the cover textures and SceneScripts.
+    fn poll_media(&mut self) {
+        let Some(next) = self
+            .mpris_monitor
+            .as_ref()
+            .and_then(|m| m.snapshot_if_changed(&mut self.last_mpris_rev))
+        else {
+            return;
+        };
+        let prev = std::mem::replace(&mut self.media, next);
+        let now = &self.media;
+
+        if now.playback != prev.playback {
+            self.script_engine.dispatch_media_playback(now.playback as i32);
+        }
+        if !now.same_properties(&prev) {
+            self.script_engine.dispatch_media_properties(&MediaInfo {
+                title: now.title.clone(),
+                artist: now.artist.clone(),
+                album_title: now.album.clone(),
+                album_artist: now.album_artist.clone(),
+                genres: now.genres.clone(),
+            });
+        }
+        if !now.same_cover(&prev) {
+            self.tex_store.set_media_cover(&self.gl, now.cover.as_deref());
+            for layer in &mut self.layers {
+                let baked = match &mut layer.payload {
+                    LayerPayload::Image(i) => i.baked_fbo.take(),
+                    LayerPayload::Text(t) => t.baked_fbo.take(),
+                    _ => None,
+                };
+                if let Some(old) = baked {
+                    self.fbo_pool.release(old);
+                }
+            }
+            let thumb = now.cover.as_ref().map_or_else(MediaThumbnail::default, |c| MediaThumbnail {
+                has_thumbnail: true,
+                primary: c.colors.primary,
+                secondary: c.colors.secondary,
+                tertiary: c.colors.tertiary,
+                text: c.colors.text,
+                high_contrast: c.colors.high_contrast,
+            });
+            self.script_engine.dispatch_media_thumbnail(&thumb);
+        }
+        if !now.same_timeline(&prev) {
+            self.script_engine.dispatch_media_timeline(now.position_sec, now.duration_sec);
+        }
+    }
+
     /// Build a visibility mask of texture indices referenced by currently visible
     /// (`effective_visible && alpha > 0.001`) layers (base material + visible effect passes +
     /// particle emitters), and update ONLY those animated textures.
-    fn update_visible_animated_textures(&mut self, dt: f32) {
+    fn update_visible_animated_textures(&mut self, dt: f32) -> bool {
         let tex_count = self.tex_store.len();
         self.active_tex_mask.resize(tex_count, false);
         self.active_tex_mask.fill(false);
@@ -2145,132 +2383,22 @@ impl SceneRenderer {
                             }
                         }
                     }
-                    LayerPayload::Particle(emitters) => {
-                        for em in emitters {
-                            if em.tex_idx < tex_count {
-                                self.active_tex_mask[em.tex_idx] = true;
-                            }
-                        }
-                    }
-                    LayerPayload::Group => {}
+                    LayerPayload::Particle(Some(p)) => p.mark_textures(&mut self.active_tex_mask),
+                    LayerPayload::Particle(None) | LayerPayload::Group => {}
                 }
             }
         }
 
+        self.tex_store.mark_media_placeholders(&mut self.active_tex_mask);
         self.tex_store
-            .update_active(&self.gl, dt, &self.active_tex_mask);
+            .update_active(&self.gl, dt, &self.active_tex_mask)
     }
 
     // ------------------------------------------------------------------------
     // Scene graph, timeline animations, puppet skinning, and particle simulation
     // ------------------------------------------------------------------------
 
-    fn apply_timeline_animations(&mut self) {
-        let t = self.runtime_sec;
-        let props = &self.user_props;
-        let mut st = self.script_engine.state_mut();
-        for (idx, obj) in self.scene.objects.iter().enumerate() {
-            let Some(sl) = st.layers.get_mut(idx) else {
-                continue;
-            };
-            if obj.origin.has_animation() && !obj.origin.is_scripted() {
-                sl.origin = obj.origin.resolve_at(props, t);
-            }
-            if obj.scale.has_animation() && !obj.scale.is_scripted() {
-                sl.scale = obj.scale.resolve_at(props, t);
-            }
-            if obj.angles.has_animation() && !obj.angles.is_scripted() {
-                sl.angles = obj.angles.resolve_at(props, t);
-            }
-            if obj.parallax_depth.has_animation() && !obj.parallax_depth.is_scripted() {
-                sl.parallax_depth = obj.parallax_depth.resolve_at(props, t);
-            }
-            match &obj.kind {
-                ObjectKind::Image(img) => {
-                    if img.alpha.has_animation() && !img.alpha.is_scripted() {
-                        sl.alpha = img.alpha.resolve_at(props, t);
-                    }
-                    if img.color.has_animation() && !img.color.is_scripted() {
-                        sl.color = img.color.resolve_at(props, t);
-                    }
-                    if img.brightness.has_animation() && !img.brightness.is_scripted() {
-                        if let Some(LayerPayload::Image(img_rt)) =
-                            self.layers.get_mut(idx).map(|l| &mut l.payload)
-                        {
-                            img_rt.brightness_default = img.brightness.resolve_at(props, t);
-                        }
-                    }
-                    for (ei, eff) in img.effects.iter().enumerate() {
-                        let Some(seff) = sl.effects.get_mut(ei) else {
-                            continue;
-                        };
-                        for pass in &eff.passes {
-                            for (uname, dval) in &pass.constant_shader_values {
-                                if dval.has_animation() && !dval.is_scripted() {
-                                    let resolved = dval.resolve_at(props, t);
-                                    let sv = match resolved {
-                                        ShaderValue::Float(f) => ScriptValue::Float(f),
-                                        ShaderValue::Int(i) => ScriptValue::Float(i as f32),
-                                        ShaderValue::Vec2(v) => ScriptValue::Vec2(v),
-                                        ShaderValue::Vec3(v) => ScriptValue::Vec3(v),
-                                        ShaderValue::Vec4(v) => ScriptValue::Vec4(v),
-                                    };
-                                    seff.uniforms.insert(uname.clone(), sv);
-                                    sl.dirty.insert(wpe_script::LayerDirtyFlags::EFFECTS);
-                                }
-                            }
-                        }
-                    }
-                }
-                ObjectKind::Text(tobj) => {
-                    if tobj.alpha.has_animation() && !tobj.alpha.is_scripted() {
-                        sl.alpha = tobj.alpha.resolve_at(props, t);
-                    }
-                    if tobj.color.has_animation() && !tobj.color.is_scripted() {
-                        sl.color = tobj.color.resolve_at(props, t);
-                    }
-                    if tobj.brightness.has_animation() && !tobj.brightness.is_scripted() {
-                        if let Some(LayerPayload::Text(text_rt)) =
-                            self.layers.get_mut(idx).map(|l| &mut l.payload)
-                        {
-                            text_rt.brightness_default = tobj.brightness.resolve_at(props, t);
-                        }
-                    }
-                    if tobj.pointsize.has_animation() && !tobj.pointsize.is_scripted() {
-                        if let Some(LayerPayload::Text(text_rt)) =
-                            self.layers.get_mut(idx).map(|l| &mut l.payload)
-                        {
-                            text_rt.pointsize_default = tobj.pointsize.resolve_at(props, t);
-                        }
-                    }
-                    for (ei, eff) in tobj.effects.iter().enumerate() {
-                        let Some(seff) = sl.effects.get_mut(ei) else {
-                            continue;
-                        };
-                        for pass in &eff.passes {
-                            for (uname, dval) in &pass.constant_shader_values {
-                                if dval.has_animation() && !dval.is_scripted() {
-                                    let resolved = dval.resolve_at(props, t);
-                                    let sv = match resolved {
-                                        ShaderValue::Float(f) => ScriptValue::Float(f),
-                                        ShaderValue::Int(i) => ScriptValue::Float(i as f32),
-                                        ShaderValue::Vec2(v) => ScriptValue::Vec2(v),
-                                        ShaderValue::Vec3(v) => ScriptValue::Vec3(v),
-                                        ShaderValue::Vec4(v) => ScriptValue::Vec4(v),
-                                    };
-                                    seff.uniforms.insert(uname.clone(), sv);
-                                    sl.dirty.insert(wpe_script::LayerDirtyFlags::EFFECTS);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn evaluate_scene_graph(&mut self, dt: f32, cursor_world: Vec2, audio_avg: f32) {
+    fn evaluate_scene_graph(&mut self, dt: f32, cursor_world: Vec2, audio: &AudioSpectrum) {
         let topo_len = self.topo_order.len();
         for ti in 0..topo_len {
             let idx = self.topo_order[ti];
@@ -2323,7 +2451,7 @@ impl SceneRenderer {
             }
 
             // Evaluate puppet bone world matrices & feed them back to ScriptSceneState
-            if effective_visible {
+            if effective_visible || self.composite_capture_targets.contains_key(&idx) {
                 if let LayerPayload::Image(ref mut img_rt) = self.layers[idx].payload {
                     // Advance spritesheet frame index
                     if let TexBinding::Asset(t0) = img_rt.textures[0] {
@@ -2350,79 +2478,47 @@ impl SceneRenderer {
                         }
                     }
 
-                    // Evaluate puppet bones from live ScriptAnimLayerState
-                    if let Some(ref puppet) = img_rt.puppet {
+                    // Evaluate puppet bones, bone alphas & blend channel weights from live ScriptAnimLayerState
+                    if let Some(ref mut puppet) = img_rt.puppet {
                         if !puppet.mdl.bones.is_empty() {
-                            let eval_layers: Vec<(i32, f32, f32, f32, bool)> = {
+                            let (eval_layers, track_samples): (
+                                Vec<(i32, f32, f32, f32, bool)>,
+                                Vec<(usize, f32, f32)>,
+                            ) = {
                                 let st = self.script_engine.state();
-                                st.layers
-                                    .get(idx)
-                                    .map(|sl| {
-                                        sl.anim_layers
-                                            .iter()
-                                            .filter(|a| a.visible && a.blend.abs() > 1e-5)
-                                            .map(|a| {
-                                                let t_off = if a.fps > 0.0 {
-                                                    a.frame / a.fps
-                                                } else {
-                                                    0.0
-                                                };
-                                                (
-                                                    a.animation_id as i32,
-                                                    0.0,
-                                                    a.blend,
-                                                    t_off,
-                                                    a.additive,
-                                                )
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
+                                let mut ev = Vec::new();
+                                let mut ts = Vec::new();
+                                if let Some(sl) = st.layers.get(idx) {
+                                    for a in sl.anim_layers.iter().filter(|a| a.visible && a.blend.abs() > 1e-5) {
+                                        let t_off = if a.fps > 0.0 { a.frame / a.fps } else { 0.0 };
+                                        ev.push((a.animation_id as i32, 0.0, a.blend, t_off, a.additive));
+                                        if let Some(clip_idx) = puppet.mdl.clips.iter().position(|c| c.id == a.animation_id as u32) {
+                                            ts.push((clip_idx, t_off, a.blend));
+                                        }
+                                    }
+                                }
+                                (ev, ts)
                             };
                             let bone_worlds =
                                 puppet.mdl.evaluate_bone_worlds_layered(&eval_layers, 0.0);
+                            puppet.bone_alphas = puppet.mdl.evaluate_bone_alphas(&track_samples);
+                            puppet.blend_weights = puppet.mdl.evaluate_blend_weights(&track_samples);
                             if let Some(sl) = self.script_engine.state_mut().layers.get_mut(idx) {
                                 sl.bone_world_matrices = bone_worlds;
                             }
                         }
                     }
-                } else if let LayerPayload::Particle(ref mut emitters) = self.layers[idx].payload {
-                    // Transform pointer into particle layer's local coordinate space
-                    let inv_world = world_mat.inverse();
-                    let local_ptr3 =
-                        inv_world.transform_point3(Vec3::new(cursor_world.x, cursor_world.y, 0.0));
-                    let local_ptr = Vec2::new(local_ptr3.x, local_ptr3.y);
-
-                    // Apply script particle overrides if any
-                    let overrides_map = self
-                        .script_engine
-                        .state()
-                        .layers
-                        .get(idx)
-                        .map(|sl| sl.particle_overrides.clone());
-
-                    for em in emitters.iter_mut() {
-                        if let Some(ref ov) = overrides_map {
-                            if let Some(v) = ov.get("alpha") {
-                                em.system.overrides.alpha = v.as_f32().max(0.0);
-                            }
-                            if let Some(v) = ov.get("rate") {
-                                em.system.overrides.rate = v.as_f32().max(0.0);
-                            }
-                            if let Some(v) = ov.get("size") {
-                                em.system.overrides.size = v.as_f32().max(0.0);
-                            }
-                            if let Some(v) = ov.get("speed") {
-                                em.system.overrides.speed = v.as_f32();
-                            }
-                            if let Some(v) = ov.get("color") {
-                                em.system.overrides.color = Some(v.as_vec3());
-                            }
-                            if let Some(v) = ov.get("colorn") {
-                                em.system.overrides.colorn = Some(v.as_vec3());
-                            }
-                        }
-                        em.system.update(dt, local_ptr, audio_avg);
+                } else if let LayerPayload::Particle(Some(ref mut particles)) = self.layers[idx].payload {
+                    let ctx = UpdateContext {
+                        dt,
+                        pointer: cursor_world,
+                        scene_size: Vec2::new(self.ortho_w, self.ortho_h),
+                        audio_left: &audio.left_16,
+                        audio_right: &audio.right_16,
+                    };
+                    let st = self.script_engine.state();
+                    if let Some(sl) = st.layers.get(idx) {
+                        particles.update(&ctx, world_mat, &sl.particle_overrides, &self.user_props, self.runtime_sec);
                     }
                 }
             }
@@ -2430,6 +2526,27 @@ impl SceneRenderer {
     }
 
     fn compute_camera_vp(&self) -> Mat4 {
+        if self.scene.general.is_3d_perspective {
+            let aspect = (self.render_w.max(1) as f32) / (self.render_h.max(1) as f32);
+            let fov_rad = self.scene.general.fov.clamp(10.0, 140.0).to_radians();
+            let near_z = self.scene.general.nearz.max(0.01);
+            let far_z = self.scene.general.farz.max(near_z + 10.0);
+            let mut eye = self.scene.camera.eye;
+            let center = self.scene.camera.center;
+            let up = if self.scene.camera.up.length_squared() > 1e-5 {
+                self.scene.camera.up.normalize()
+            } else {
+                Vec3::Y
+            };
+            if self.parallax_enabled {
+                eye.x += (self.parallax_pos.x - 0.5) * 40.0;
+                eye.y -= (self.parallax_pos.y - 0.5) * 40.0;
+            }
+            let view = Mat4::look_at_rh(eye, center, up);
+            let proj = Mat4::perspective_rh_gl(fov_rad, aspect, near_z, far_z);
+            return proj * view;
+        }
+
         let mut proj = Mat4::orthographic_rh_gl(
             0.0,
             self.ortho_w,
@@ -2439,15 +2556,10 @@ impl SceneRenderer {
             10000.0,
         );
 
-        let zoom = self.scene.general.zoom;
-        if zoom.is_finite() && (zoom - 1.0).abs() > 1e-4 && zoom > 0.05 {
-            let cx = self.ortho_w * 0.5;
-            let cy = self.ortho_h * 0.5;
-            let zoom_mat = Mat4::from_translation(Vec3::new(cx, cy, 0.0))
-                * Mat4::from_scale(Vec3::new(zoom, zoom, 1.0))
-                * Mat4::from_translation(Vec3::new(-cx, -cy, 0.0));
-            proj *= zoom_mat;
-        }
+        let (center, zoom) = self.camera_view();
+        proj *= Mat4::from_translation(Vec3::new(self.ortho_w * 0.5, self.ortho_h * 0.5, 0.0))
+            * Mat4::from_scale(Vec3::new(zoom, zoom, 1.0))
+            * Mat4::from_translation(-center.extend(0.0));
 
         if self.shake_enabled && self.shake_amplitude > 1e-4 {
             let t = self.runtime_sec * self.shake_speed.max(0.1);
@@ -2468,7 +2580,13 @@ impl SceneRenderer {
     // Layer rendering dispatch
     // ------------------------------------------------------------------------
 
-    fn render_single_layer(&mut self, layer_idx: usize, vp: Mat4, audio: &AudioSpectrum) {
+    fn render_single_layer(
+        &mut self,
+        layer_idx: usize,
+        vp: Mat4,
+        audio: &AudioSpectrum,
+        capture_only: bool,
+    ) {
         let (alpha, color, text_str, halign, valign) = {
             let st = self.script_engine.state();
             if let Some(sl) = st.layers.get(layer_idx) {
@@ -2493,7 +2611,8 @@ impl SceneRenderer {
         let is_text = matches!(self.layers[layer_idx].payload, LayerPayload::Text(_));
 
         if is_image {
-            self.render_image_layer(layer_idx, vp, color, alpha, audio);
+            self.render_image_layer(layer_idx, vp, color, alpha, audio, capture_only);
+        } else if capture_only {
         } else if is_particle {
             self.render_particle_layer(layer_idx, vp, audio);
         } else if is_text {
@@ -2518,6 +2637,10 @@ impl SceneRenderer {
             return self.tex_store.get(self.tex_store.black).tex;
         };
         unsafe {
+            // The levels of an earlier reflection are stale now.
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(dst.tex));
+            self.gl
+                .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
             self.gl
                 .bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.master_fbo.fbo));
             self.gl
@@ -2540,7 +2663,7 @@ impl SceneRenderer {
         dst.tex
     }
 
-    fn capture_master_region_to_fbo(&mut self, dst: Fbo, mvp: Mat4) {
+    fn capture_master_region_to_fbo(&mut self, dst: Fbo, mvp: Mat4, alpha: f32) {
         // Project unit-quad corners into master_fbo UV space (OpenGL bottom-up: NDC [-1..1] -> [0..1]).
         let p_tl = mvp.project_point3(Vec3::new(-0.5, 0.5, 0.0));
         let p_tr = mvp.project_point3(Vec3::new(0.5, 0.5, 0.0));
@@ -2563,8 +2686,10 @@ impl SceneRenderer {
             self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
             self.gl.active_texture(glow::TEXTURE0);
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(self.master_fbo.tex));
+            self.gl.bind_texture(
+                glow::TEXTURE_2D,
+                Some(self.compose_source.unwrap_or(self.master_fbo).tex),
+            );
         }
 
         self.builtin_quad.bind(&self.gl);
@@ -2576,7 +2701,8 @@ impl SceneRenderer {
         self.builtin_quad
             .set_vec4(&self.gl, "g_Texture0Rotation", rot);
         self.builtin_quad.set_i32(&self.gl, "u_UseSpriteXform", 1);
-        self.builtin_quad.set_vec4(&self.gl, "g_Color4", Vec4::ONE);
+        self.builtin_quad
+            .set_vec4(&self.gl, "g_Color4", Vec4::new(1.0, 1.0, 1.0, alpha));
         self.builtin_quad.set_i32(&self.gl, "u_TexFormat", 0);
         self.builtin_quad.set_i32(&self.gl, "u_BlendMode", 0);
 
@@ -2677,6 +2803,7 @@ impl SceneRenderer {
         color: Vec3,
         alpha: f32,
         audio: &AudioSpectrum,
+        capture_only: bool,
     ) {
         // Gather live effect visibility, dirty flags, & uniform overrides from ScriptSceneState
         let (eff_vis_list, eff_uniforms_list, bone_worlds, dirty_effects) = {
@@ -2710,6 +2837,9 @@ impl SceneRenderer {
             alignment,
             fullscreen,
             passthrough,
+            copy_background,
+            is_sprite,
+            camera_relative,
             color_blend_mode,
             blending,
             brightness,
@@ -2731,6 +2861,9 @@ impl SceneRenderer {
                 img_rt.alignment.clone(),
                 img_rt.fullscreen,
                 img_rt.passthrough,
+                img_rt.copy_background,
+                img_rt.is_sprite,
+                img_rt.camera_relative,
                 img_rt.color_blend_mode,
                 img_rt.blending,
                 img_rt.brightness_default,
@@ -2741,6 +2874,12 @@ impl SceneRenderer {
             )
         };
 
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return;
+        }
+
+        // the colour of a solid layer belongs to its placeholder, covers and user textures are not tinted
+        let color = if self.solid_shows_user_texture(layer_idx) { Vec3::ONE } else { color };
         let color4 = Vec4::new(
             color.x * brightness,
             color.y * brightness,
@@ -2748,8 +2887,39 @@ impl SceneRenderer {
             alpha,
         );
 
+        let effective_world_mat = if is_sprite && self.scene.general.is_3d_perspective {
+            let pos = world_mat.col(3).truncate()
+                + if camera_relative {
+                    self.scene.camera.eye
+                } else {
+                    Vec3::ZERO
+                };
+            let scale = Vec3::new(
+                world_mat.col(0).truncate().length().max(1e-4),
+                world_mat.col(1).truncate().length().max(1e-4),
+                world_mat.col(2).truncate().length().max(1e-4),
+            );
+            let fwd = (self.scene.camera.center - self.scene.camera.eye).normalize_or_zero();
+            let up_hint = self.scene.camera.up.normalize_or_zero();
+            let right = fwd.cross(up_hint).normalize_or_zero();
+            let up = right.cross(fwd).normalize_or_zero();
+            let rot = if right.length_squared() > 0.5 && up.length_squared() > 0.5 {
+                Mat4::from_cols(
+                    right.extend(0.0),
+                    up.extend(0.0),
+                    (-fwd).extend(0.0),
+                    Vec4::W,
+                )
+            } else {
+                Mat4::IDENTITY
+            };
+            Mat4::from_translation(pos) * rot * Mat4::from_scale(scale)
+        } else {
+            world_mat
+        };
+
         let quad_model = build_quad_model_matrix(
-            world_mat,
+            effective_world_mat,
             size,
             &alignment,
             fullscreen,
@@ -2759,16 +2929,38 @@ impl SceneRenderer {
 
         let capture_names = self.composite_capture_targets.get(&layer_idx).cloned();
 
-        // Passthrough fullscreen/compose layers with NO visible effects are a no-op UNLESS
+        let (puppet_sheet, plain_sheet, blends_in_base) = match &self.layers[layer_idx].payload {
+            LayerPayload::Image(i) => (
+                i.puppet_composite.is_some(),
+                match i.textures {
+                    [TexBinding::Asset(t), ref rest @ ..] => {
+                        let t = self.tex_store.get(t);
+                        let plain = t.sprite_frames.is_empty()
+                            && rest.iter().all(|b| matches!(b, TexBinding::Unbound));
+                        plain.then_some(t.tex)
+                    }
+                    _ => None,
+                },
+                i.effects.is_empty(),
+            ),
+            _ => return,
+        };
+
+        // Passthrough fullscreen/compose layers that change nothing are a no-op UNLESS
         // another layer references their `_rt_imageLayerComposite_<id>_a/b` snapshot!
-        if passthrough && !has_visible_effects {
+        if passthrough
+            && !has_visible_effects
+            && color_blend_mode == 0
+            && color4 == Vec4::ONE
+            && self.compose_source.is_none()
+        {
             if let Some(ref names) = capture_names {
                 let cw = size.x.round().max(1.0) as u32;
                 let ch = size.y.round().max(1.0) as u32;
                 let mvp = vp * quad_model;
                 for name in names {
                     if let Some(dst) = self.ensure_scene_composite_fbo(name, cw, ch) {
-                        self.capture_master_region_to_fbo(dst, mvp);
+                        self.capture_master_region_to_fbo(dst, mvp, 1.0);
                     }
                 }
             }
@@ -2784,6 +2976,11 @@ impl SceneRenderer {
                 img_rt.baked_fbo.unwrap().tex
             };
             self.stats.baked_static_layers += 1;
+            if puppet_sheet {
+                let mvp = vp * world_mat;
+                self.draw_puppet(layer_idx, baked_tex, mvp, Vec4::ONE, blending, color_blend_mode, &bone_worlds);
+                return;
+            }
             self.draw_textured_quad_to_master(
                 baked_tex,
                 vp * quad_model,
@@ -2801,8 +2998,22 @@ impl SceneRenderer {
             None
         };
 
+        if let Some(tex) = plain_sheet
+            && puppet_sheet
+            && !has_visible_effects
+            && capture_names.is_none()
+        {
+            self.draw_puppet(layer_idx, tex, vp * world_mat, color4, blending, color_blend_mode, &bone_worlds);
+            return;
+        }
+
         // FAST PATH 2: Direct render to master FBO when no visible effects (and no composite capture)!
-        if !has_visible_effects && capture_names.is_none() {
+        if !has_visible_effects
+            && capture_names.is_none()
+            && !passthrough
+            && !puppet_sheet
+            && (color_blend_mode == 0 || blends_in_base)
+        {
             self.draw_image_base(
                 layer_idx,
                 vp,
@@ -2813,7 +3024,7 @@ impl SceneRenderer {
                 &bone_worlds,
                 bg_tex,
                 audio,
-                false,
+                None,
             );
             return;
         }
@@ -2823,10 +3034,10 @@ impl SceneRenderer {
         // FBOs inside `run_effects_on_fbo` downsample!
         let has_puppet = matches!(
             &self.layers[layer_idx].payload,
-            LayerPayload::Image(img_rt) if img_rt.puppet.is_some()
+            LayerPayload::Image(img_rt) if img_rt.puppet.is_some() && !puppet_sheet
         );
 
-        let (eff_w, eff_h) = compute_effect_fbo_size(
+        let (mut eff_w, mut eff_h) = compute_effect_fbo_size(
             size.x.round().max(1.0) as u32,
             size.y.round().max(1.0) as u32,
             self.render_w,
@@ -2836,6 +3047,15 @@ impl SceneRenderer {
             false,
             self.dynamic_effect_scale,
         );
+
+        if puppet_sheet {
+            // the parts of a sheet are spread out, so its size on screen says nothing about how
+            // large each one is drawn
+            let density = world_mat.x_axis.truncate().length() * self.render_h as f32 / self.ortho_h;
+            let scale = density.min(1.0) * self.dynamic_effect_scale;
+            eff_w = ((size.x * scale) as u32).clamp(1, 4096);
+            eff_h = ((size.y * scale) as u32).clamp(1, 4096);
+        }
 
         let Ok(mut ping) = self.fbo_pool.acquire(&self.gl, eff_w, eff_h, false) else {
             // Fallback to direct render if FBO alloc fails
@@ -2849,7 +3069,7 @@ impl SceneRenderer {
                 &bone_worlds,
                 bg_tex,
                 audio,
-                false,
+                None,
             );
             return;
         };
@@ -2863,7 +3083,7 @@ impl SceneRenderer {
         }
 
         if passthrough {
-            if fullscreen {
+            if fullscreen && copy_background {
                 // Fullscreen passthrough layers start from a Y-flipped copy of Master Scene FBO (row 0 = TOP).
                 unsafe {
                     self.gl
@@ -2886,7 +3106,11 @@ impl SceneRenderer {
                 }
             } else {
                 // Partial-region composelayer captures its exact screen-space region into `ping`.
-                self.capture_master_region_to_fbo(ping, vp * quad_model);
+                // Without `copybackground` the colors are still there but transparent, like the
+                // stock composelayer shader does with CLEARALPHA.
+                // Attached layers already sit on the right background in `compose_source`.
+                let alpha = if copy_background || self.compose_source.is_some() { 1.0 } else { 0.0 };
+                self.capture_master_region_to_fbo(ping, vp * quad_model, alpha);
                 unsafe {
                     self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(ping.fbo));
                     self.gl.viewport(0, 0, ping.width as i32, ping.height as i32);
@@ -2918,7 +3142,7 @@ impl SceneRenderer {
                 &bone_worlds,
                 bg_tex,
                 audio,
-                true,
+                Some((vp, quad_model)),
             );
         }
 
@@ -2942,6 +3166,10 @@ impl SceneRenderer {
         if let Some(ref names) = capture_names {
             self.store_composite_capture(names, ping);
         }
+        if capture_only {
+            self.fbo_pool.release(ping);
+            return;
+        }
 
         // Composite final effect output back onto master scene FBO
         unsafe {
@@ -2952,13 +3180,18 @@ impl SceneRenderer {
         }
         let final_tex = ping.tex;
         let composite_color = if passthrough { color4 } else { Vec4::ONE };
-        self.draw_textured_quad_to_master(
-            final_tex,
-            vp * quad_model,
-            composite_color,
-            blending,
-            color_blend_mode,
-        );
+        if puppet_sheet {
+            let mvp = vp * world_mat;
+            self.draw_puppet(layer_idx, final_tex, mvp, Vec4::ONE, blending, color_blend_mode, &bone_worlds);
+        } else {
+            self.draw_textured_quad_to_master(
+                final_tex,
+                vp * quad_model,
+                composite_color,
+                blending,
+                color_blend_mode,
+            );
+        }
 
         // If static baking is enabled for this layer, store `ping` permanently and skip effects forever!
         if bake_once {
@@ -2987,18 +3220,21 @@ impl SceneRenderer {
         bone_worlds: &[Mat4],
         bg_tex: Option<glow::Texture>,
         audio: &AudioSpectrum,
-        into_effect_fbo: bool,
+        // view and model matrix in the scene, when drawing into an effect FBO
+        scene_xform: Option<(Mat4, Mat4)>,
     ) {
         let LayerPayload::Image(ref mut img_rt) = self.layers[layer_idx].payload else {
             return;
         };
 
         let prog = img_rt.program.clone();
-        let has_puppet = img_rt.puppet.is_some();
+        let has_puppet = img_rt.puppet.is_some() && img_rt.puppet_composite.is_none();
 
         // Prepare skinning matrices if this is a puppet
         let mut skin_mats: Vec<Mat4> = Vec::new();
-        if let Some(ref mut puppet) = img_rt.puppet {
+        if let Some(ref mut puppet) = img_rt.puppet
+            && has_puppet
+        {
             if !puppet.mdl.bones.is_empty() && bone_worlds.len() == puppet.mdl.bones.len() {
                 skin_mats.reserve(puppet.mdl.bones.len());
                 for (w, b) in bone_worlds.iter().zip(puppet.mdl.bones.iter()) {
@@ -3013,7 +3249,7 @@ impl SceneRenderer {
 
         // Model matrix: puppets already have vertex coordinates in pixel units; quads are [-0.5..+0.5]
         let model_mat = if has_puppet {
-            if into_effect_fbo {
+            if scene_xform.is_some() {
                 Mat4::IDENTITY
             } else {
                 world_mat
@@ -3023,6 +3259,8 @@ impl SceneRenderer {
         };
         let mvp = vp * model_mat;
         let normal_mat = Mat3::from_mat4(model_mat).inverse().transpose();
+        let (scene_vp, scene_model) = scene_xform.unwrap_or((vp, model_mat));
+        let scene_normal_mat = Mat3::from_mat4(scene_model).inverse().transpose();
 
         prog.bind(&self.gl);
         prog.apply_defaults(&self.gl);
@@ -3058,11 +3296,7 @@ impl SceneRenderer {
                     }
                 }
                 _ => {
-                    let fb = if slot == 0 {
-                        self.tex_store.get(self.tex_store.white)
-                    } else {
-                        self.tex_store.get(self.tex_store.transparent)
-                    };
+                    let fb = self.tex_store.get(self.tex_store.transparent);
                     (fb.tex, fb.resolution_vec4(), fb.texel_vec4(), 0)
                 }
             };
@@ -3077,21 +3311,37 @@ impl SceneRenderer {
             let texel_name = TEX_TEXEL_NAMES[slot];
             prog.set_vec4(&self.gl, res_name, res);
             prog.set_vec4(&self.gl, texel_name, texel);
+            if matches!(img_rt.textures[slot], TexBinding::FullFrameBuffer) {
+                let info = format!("g_Texture{slot}MipMapInfo");
+                if prog.has_uniform(&info) {
+                    // rough surfaces reflect a blurrier level of the frame
+                    unsafe {
+                        self.gl.generate_mipmap(glow::TEXTURE_2D);
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MIN_FILTER,
+                            glow::LINEAR_MIPMAP_LINEAR as i32,
+                        );
+                    }
+                    prog.set_f32(&self.gl, &info, res.x.max(res.y).log2().floor());
+                }
+            }
         }
 
         // Standard WE matrices & uniforms
         prog.set_mat4(&self.gl, "g_ModelViewProjectionMatrix", &mvp);
         prog.set_mat4(&self.gl, "g_ModelMatrix", &model_mat);
-        prog.set_mat4(&self.gl, "g_AltModelMatrix", &model_mat);
+        prog.set_mat4(&self.gl, "g_AltModelMatrix", &scene_model);
         prog.set_mat4(&self.gl, "g_ViewProjectionMatrix", &vp);
-        prog.set_mat4(&self.gl, "g_AltViewProjectionMatrix", &vp);
+        prog.set_mat4(&self.gl, "g_AltViewProjectionMatrix", &scene_vp);
         prog.set_mat3(&self.gl, "g_NormalModelMatrix", &normal_mat);
-        prog.set_mat3(&self.gl, "g_AltNormalModelMatrix", &normal_mat);
-        prog.set_vec3(
-            &self.gl,
-            "g_EyePosition",
-            Vec3::new(self.ortho_w * 0.5, self.ortho_h * 0.5, 1000.0),
-        );
+        prog.set_mat3(&self.gl, "g_AltNormalModelMatrix", &scene_normal_mat);
+        let eye_pos = if self.scene.general.is_3d_perspective {
+            self.scene.camera.eye
+        } else {
+            Vec3::new(self.ortho_w * 0.5, self.ortho_h * 0.5, 1000.0)
+        };
+        prog.set_vec3(&self.gl, "g_EyePosition", eye_pos);
 
         let (sp_trans, sp_rot) = slot0_sprite_xform.unwrap_or((Vec2::ZERO, Vec4::new(1.0, 0.0, 0.0, 1.0)));
         prog.set_vec2(&self.gl, "g_Texture0Translation", sp_trans);
@@ -3131,19 +3381,40 @@ impl SceneRenderer {
                 self.pointer_norm.x,
                 self.pointer_norm.y,
                 if self.pointer_left_down { 1.0 } else { 0.0 },
-                0.0,
+                if self.pointer_left_clicked { 1.0 } else { 0.0 },
             ),
         );
         prog.set_vec2(&self.gl, "g_ParallaxPosition", self.parallax_pos);
-        prog.set_vec3(&self.gl, "g_LightAmbientColor", Vec3::ONE);
-        prog.set_vec3(&self.gl, "g_LightSkylightColor", Vec3::splat(0.5));
+        lights::bind_lights(&self.gl, &prog, &self.scene, &self.user_props, self.runtime_sec);
 
         if prog.deps.reads_bones && !skin_mats.is_empty() {
             prog.set_mat4x3_array(&self.gl, "g_Bones", &skin_mats, &mut self.bone_scratch);
             if prog.has_uniform("g_BonesAlpha") {
-                let ones = vec![1.0f32; skin_mats.len()];
-                prog.set_f32_array(&self.gl, "g_BonesAlpha", &ones);
+                if let Some(ref puppet) = img_rt.puppet
+                    && puppet.bone_alphas.len() == skin_mats.len()
+                {
+                    prog.set_f32_array(&self.gl, "g_BonesAlpha", &puppet.bone_alphas);
+                } else {
+                    let ones = vec![1.0f32; skin_mats.len()];
+                    prog.set_f32_array(&self.gl, "g_BonesAlpha", &ones);
+                }
             }
+        }
+        if prog.has_uniform("g_BlendMap")
+            && let Some(ref puppet) = img_rt.puppet
+            && !puppet.blend_weights.is_empty()
+        {
+            let rows = puppet.blend_weights.len().div_ceil(4);
+            let mut packed = vec![Vec4::ZERO; rows];
+            for (wi, &w) in puppet.blend_weights.iter().enumerate() {
+                match wi % 4 {
+                    0 => packed[wi / 4].x = w,
+                    1 => packed[wi / 4].y = w,
+                    2 => packed[wi / 4].z = w,
+                    _ => packed[wi / 4].w = w,
+                }
+            }
+            prog.set_vec4_array(&self.gl, "g_BlendMap", &packed);
         }
         if prog.deps.reads_audio {
             bind_audio_uniforms(&self.gl, &prog, audio);
@@ -3159,13 +3430,21 @@ impl SceneRenderer {
 
         // Draw geometry (puppet indexed mesh OR unit quad)
         unsafe {
-            if let Some(ref puppet) = img_rt.puppet {
+            if img_rt.alpha_writing_disabled {
+                self.gl.color_mask(true, true, true, false);
+            }
+            if let Some(ref puppet) = img_rt.puppet
+                && has_puppet
+            {
                 self.gl.bind_vertex_array(Some(puppet.vao));
                 self.gl
                     .draw_elements(glow::TRIANGLES, puppet.index_count, glow::UNSIGNED_SHORT, 0);
             } else {
                 self.gl.bind_vertex_array(Some(self.unit_quad_vao));
                 self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            }
+            if img_rt.alpha_writing_disabled {
+                self.gl.color_mask(true, true, true, true);
             }
             self.gl.bind_vertex_array(None);
         }
@@ -3216,11 +3495,14 @@ impl SceneRenderer {
 
             // Acquire temporary or persistent named FBOs declared by this effect
             let mut temp_fbos: AHashMap<String, Fbo> = AHashMap::new();
+            // Size WE gives each buffer. Shaders derive blur radii and texel offsets from it, so
+            // they get this one even when ours is smaller.
+            let mut nominal: AHashMap<String, Vec2> = AHashMap::new();
             for spec in &fbo_specs {
                 let is_float = spec.format.to_ascii_lowercase().contains("16f")
                     || spec.format.to_ascii_lowercase().contains("rgba16");
                 let (fw, fh) = if let (Some(w), Some(h)) = (spec.width, spec.height) {
-                    (w.clamp(1, self.render_w), h.clamp(1, self.render_h))
+                    (w.max(1), h.max(1))
                 } else if let Some(fit) = spec.fit
                     && fit.is_finite()
                     && fit > 1.0
@@ -3228,21 +3510,28 @@ impl SceneRenderer {
                     let lw = layer_size.x.max(1.0);
                     let lh = layer_size.y.max(1.0);
                     let scale = fit / lw.max(lh);
-                    (
-                        (lw * scale).round().clamp(1.0, self.render_w.max(1) as f32) as u32,
-                        (lh * scale).round().clamp(1.0, self.render_h.max(1) as f32) as u32,
-                    )
+                    ((lw * scale).round().max(1.0) as u32, (lh * scale).round().max(1.0) as u32)
                 } else {
-                    compute_effect_fbo_size(
-                        layer_size.x.round().max(1.0) as u32,
-                        layer_size.y.round().max(1.0) as u32,
-                        self.render_w,
-                        self.render_h,
-                        spec.scale.max(1.0),
-                        self.perf.effect_fbo_scale,
-                        spec.scale > 1.5,
-                        self.dynamic_effect_scale,
-                    )
+                    let size = (layer_size / spec.scale.max(1.0)).round().max(Vec2::ONE);
+                    nominal.insert(spec.name.clone(), size);
+                    if spec.scale > 1.0 {
+                        // Half the screen is as sharp as a downsampled buffer has to be.
+                        let cap = Vec2::new(self.render_w as f32, self.render_h as f32) * 0.5;
+                        let fit = (cap / size).min_element().min(1.0) * self.dynamic_effect_scale;
+                        let size = (size * fit).round().max(Vec2::ONE);
+                        (size.x as u32, size.y as u32)
+                    } else {
+                        compute_effect_fbo_size(
+                            layer_size.x.round().max(1.0) as u32,
+                            layer_size.y.round().max(1.0) as u32,
+                            self.render_w,
+                            self.render_h,
+                            1.0,
+                            self.perf.effect_fbo_scale,
+                            false,
+                            self.dynamic_effect_scale,
+                        )
+                    }
                 };
 
                 if spec.unique {
@@ -3269,6 +3558,9 @@ impl SceneRenderer {
                         self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
                         self.gl.clear(glow::COLOR_BUFFER_BIT);
                     }
+                    if spec.repeat {
+                        fbo.set_wrap(&self.gl, glow::REPEAT);
+                    }
                     temp_fbos.insert(spec.name.clone(), fbo);
                 }
             }
@@ -3282,6 +3574,7 @@ impl SceneRenderer {
                     tgt_name,
                     prog_opt,
                     blending,
+                    alpha_writing_disabled,
                     tex_bindings,
                     pass_consts,
                     pass_anim_consts,
@@ -3298,6 +3591,7 @@ impl SceneRenderer {
                         pass.target.clone(),
                         pass.program.clone(),
                         pass.blending,
+                        pass.alpha_writing_disabled,
                         pass.textures.clone(),
                         pass.constants.clone(),
                         pass.animated_constants.clone(),
@@ -3426,8 +3720,8 @@ impl SceneRenderer {
                 // and NDC [-1..+1] `effect_quad_vao` when the shader writes `gl_Position = vec4(a_Position, 1.0)`
                 // directly (e.g. blur/shine/godrays downsample & gaussian passes)!
                 let uses_mvp = prog.has_uniform("g_ModelViewProjectionMatrix");
-                let qw = ping.width.max(1);
-                let qh = ping.height.max(1);
+                let qw = layer_size.x.round().max(1.0) as u32;
+                let qh = layer_size.y.round().max(1.0) as u32;
                 if uses_mvp {
                     self.ensure_pixel_quad(qw, qh);
                 }
@@ -3454,38 +3748,23 @@ impl SceneRenderer {
                 };
 
                 // Bind textures 0..8
+                let with_size = |tex: glow::Texture, size: Vec2| {
+                    (tex, Vec4::new(size.x, size.y, size.x, size.y), Vec4::new(1.0 / size.x, 1.0 / size.y, size.x, size.y))
+                };
+                let previous = with_size(ping.tex, layer_size.round().max(Vec2::ONE));
                 for slot in 0..9usize {
                     let (gl_tex, res, texel) = match &tex_bindings[slot] {
-                        TexBinding::Previous => {
-                            let w = ping.width.max(1) as f32;
-                            let h = ping.height.max(1) as f32;
-                            (
-                                ping.tex,
-                                Vec4::new(w, h, w, h),
-                                Vec4::new(1.0 / w, 1.0 / h, w, h),
-                            )
-                        }
+                        TexBinding::Previous => previous,
                         TexBinding::NamedFbo(n) => {
                             if let Some(&f) = persistent
                                 .get(n)
                                 .or_else(|| temp_fbos.get(n))
                                 .or_else(|| self.scene_composite_fbos.get(n))
                             {
-                                let w = f.width.max(1) as f32;
-                                let h = f.height.max(1) as f32;
-                                (
-                                    f.tex,
-                                    Vec4::new(w, h, w, h),
-                                    Vec4::new(1.0 / w, 1.0 / h, w, h),
-                                )
+                                let own = Vec2::new(f.width.max(1) as f32, f.height.max(1) as f32);
+                                with_size(f.tex, nominal.get(n).copied().unwrap_or(own))
                             } else {
-                                let w = ping.width.max(1) as f32;
-                                let h = ping.height.max(1) as f32;
-                                (
-                                    ping.tex,
-                                    Vec4::new(w, h, w, h),
-                                    Vec4::new(1.0 / w, 1.0 / h, w, h),
-                                )
+                                previous
                             }
                         }
                         TexBinding::FullFrameBuffer => {
@@ -3501,15 +3780,9 @@ impl SceneRenderer {
                         }
                         TexBinding::Unbound => {
                             if slot == 0 {
-                                let w = ping.width.max(1) as f32;
-                                let h = ping.height.max(1) as f32;
-                                (
-                                    ping.tex,
-                                    Vec4::new(w, h, w, h),
-                                    Vec4::new(1.0 / w, 1.0 / h, w, h),
-                                )
+                                previous
                             } else {
-                                let fb = self.tex_store.get(self.tex_store.white);
+                                let fb = self.tex_store.get(self.tex_store.transparent);
                                 (fb.tex, fb.resolution_vec4(), fb.texel_vec4())
                             }
                         }
@@ -3555,6 +3828,18 @@ impl SceneRenderer {
                 );
                 prog.set_mat4(&self.gl, "g_ModelMatrix", &world_mat);
                 prog.set_mat4(&self.gl, "g_ModelMatrixInverse", &world_mat.inverse());
+                prog.set_mat4(&self.gl, "g_LayerModelMatrix", &world_mat);
+                prog.set_mat4(
+                    &self.gl,
+                    "g_EffectModelMatrix",
+                    &(quad_model * Mat4::from_scale(Vec3::new(1.0 / wf, 1.0 / hf, 1.0))),
+                );
+                prog.set_mat3(
+                    &self.gl,
+                    "g_NormalModelMatrix",
+                    &Mat3::from_mat4(world_mat).inverse().transpose(),
+                );
+                prog.set_mat4(&self.gl, "g_ViewProjectionMatrix", &vp);
                 prog.set_mat4(
                     &self.gl,
                     "g_EffectTextureProjectionMatrix",
@@ -3566,8 +3851,9 @@ impl SceneRenderer {
                     &effect_tex_proj_inv,
                 );
                 prog.set_f32(&self.gl, "g_TextureReductionScale", 1.0);
-                let tw = target_fbo.width.max(1) as f32;
-                let th = target_fbo.height.max(1) as f32;
+                // One screen pixel, whatever the size of the target (see the stock bloom shaders).
+                let tw = self.render_w.max(1) as f32;
+                let th = self.render_h.max(1) as f32;
                 prog.set_vec2(&self.gl, "g_TexelSize", Vec2::new(1.0 / tw, 1.0 / th));
                 prog.set_vec2(&self.gl, "g_TexelSizeHalf", Vec2::new(0.5 / tw, 0.5 / th));
                 prog.set_f32(&self.gl, "g_Time", self.runtime_sec);
@@ -3591,13 +3877,20 @@ impl SceneRenderer {
                         self.pointer_norm.x,
                         self.pointer_norm.y,
                         if self.pointer_left_down { 1.0 } else { 0.0 },
-                        0.0,
+                        if self.pointer_left_clicked { 1.0 } else { 0.0 },
                     ),
                 );
                 prog.set_vec2(&self.gl, "g_ParallaxPosition", self.parallax_pos);
+                let eye_pos = if self.scene.general.is_3d_perspective {
+                    self.scene.camera.eye
+                } else {
+                    Vec3::new(self.ortho_w * 0.5, self.ortho_h * 0.5, 1000.0)
+                };
                 prog.set_vec4(&self.gl, "g_Color4", color4);
                 prog.set_vec3(&self.gl, "g_Color", color4.truncate());
                 prog.set_f32(&self.gl, "g_Alpha", color4.w);
+                prog.set_vec3(&self.gl, "g_EyePosition", eye_pos);
+                lights::bind_lights(&self.gl, &prog, &self.scene, &self.user_props, self.runtime_sec);
 
                 if prog.deps.reads_audio {
                     bind_audio_uniforms(&self.gl, &prog, audio);
@@ -3617,6 +3910,9 @@ impl SceneRenderer {
                 }
 
                 unsafe {
+                    if alpha_writing_disabled {
+                        self.gl.color_mask(true, true, true, false);
+                    }
                     let vao = if uses_mvp {
                         self.pixel_quad_vao
                     } else {
@@ -3624,6 +3920,9 @@ impl SceneRenderer {
                     };
                     self.gl.bind_vertex_array(Some(vao));
                     self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    if alpha_writing_disabled {
+                        self.gl.color_mask(true, true, true, true);
+                    }
                     self.gl.bind_vertex_array(None);
                 }
                 self.stats.draw_calls += 1;
@@ -3637,6 +3936,11 @@ impl SceneRenderer {
             }
 
             // Release all temporary named FBOs back to pool immediately after this effect!
+            for spec in fbo_specs.iter().filter(|s| s.repeat) {
+                if let Some(fbo) = temp_fbos.get(&spec.name) {
+                    fbo.set_wrap(&self.gl, glow::CLAMP_TO_EDGE);
+                }
+            }
             for (_, fbo) in temp_fbos.drain() {
                 self.fbo_pool.release(fbo);
             }
@@ -3696,186 +4000,6 @@ impl SceneRenderer {
         self.stats.draw_calls += 1;
     }
 
-    fn render_particle_layer(&mut self, layer_idx: usize, vp: Mat4, _audio: &AudioSpectrum) {
-        let world_mat = self.layers[layer_idx].world_mat;
-        let needs_bg_snapshot = match &self.layers[layer_idx].payload {
-            LayerPayload::Particle(emitters) => emitters
-                .iter()
-                .any(|e| e.refract && e.system.active_count() > 0),
-            _ => return,
-        };
-        let bg_tex = if needs_bg_snapshot {
-            Some(self.ensure_background_snapshot())
-        } else {
-            None
-        };
-
-        let LayerPayload::Particle(ref mut emitters) = self.layers[layer_idx].payload else {
-            return;
-        };
-
-        self.builtin_particle.bind(&self.gl);
-        self.builtin_particle.set_i32(&self.gl, "g_Texture0", 0);
-        self.builtin_particle.set_i32(&self.gl, "g_Texture1", 1);
-        self.builtin_particle.set_i32(&self.gl, "g_Texture3", 3);
-
-        for em in emitters.iter_mut() {
-            let active = em.system.active_count();
-            if active == 0 {
-                continue;
-            }
-            self.stats.active_particles += active as u32;
-
-            let child_mat = world_mat
-                * Mat4::from_translation(em.local_offset)
-                * Mat4::from_scale(em.local_scale);
-            let mvp = vp * child_mat;
-            let gpu_tex = self.tex_store.get(em.tex_idx);
-            let normal_gpu_tex = em.normal_tex_idx.map(|i| self.tex_store.get(i));
-
-            // Compensate particle quad axes for non-uniform layer scale (e.g. 1.66 x 1.09 on
-            // ultrawide snow emitters) so emitter positions span the scene while particle quads
-            // stay crisp and circular with accurate texture aspect ratio!
-            let sx = child_mat.col(0).truncate().length().max(1e-4);
-            let sy = child_mat.col(1).truncate().length().max(1e-4);
-            let s_uni = sx.min(sy);
-            // For spritesheet particle textures (e.g. 5-frame horizontal `rosepetals.tex`
-            // 512x128 with 102x128 frames), use the single-frame aspect ratio instead of the
-            // full spritesheet strip ratio so petals/leaves are never squished flat!
-            let tex_ratio = if !em.sprite_uv_rects.is_empty() {
-                if gpu_tex.gif_width > 0 && gpu_tex.gif_height > 0 {
-                    (gpu_tex.gif_height as f32) / (gpu_tex.gif_width as f32)
-                } else {
-                    let (u0, v0, u1, v1) = em.sprite_uv_rects[0];
-                    let fw = ((u1 - u0).abs() * (gpu_tex.tex_width.max(1) as f32)).max(1.0);
-                    let fh = ((v1 - v0).abs() * (gpu_tex.tex_height.max(1) as f32)).max(1.0);
-                    fh / fw
-                }
-            } else {
-                (gpu_tex.img_height.max(1) as f32) / (gpu_tex.img_width.max(1) as f32)
-            };
-            let quad_comp = Vec2::new(s_uni / sx, (s_uni / sy) * tex_ratio);
-
-            let frames_opt = if em.sprite_uv_rects.is_empty() {
-                None
-            } else {
-                Some(em.sprite_uv_rects.as_slice())
-            };
-            em.system.build_geometry_with_scale(
-                frames_opt,
-                None,
-                quad_comp,
-                &mut em.verts_scratch,
-                &mut em.indices_scratch,
-            );
-
-            if em.verts_scratch.is_empty() || em.indices_scratch.is_empty() {
-                continue;
-            }
-
-            let vbytes: &[u8] = bytemuck::cast_slice(&em.verts_scratch);
-            let ibytes: &[u8] = bytemuck::cast_slice(&em.indices_scratch);
-
-            unsafe {
-                self.gl.bind_vertex_array(Some(em.vao));
-
-                self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(em.vbo));
-                if vbytes.len() > em.vbo_cap_bytes {
-                    let alloc_sz = vbytes.len().next_power_of_two();
-                    self.gl
-                        .buffer_data_size(glow::ARRAY_BUFFER, alloc_sz as i32, glow::DYNAMIC_DRAW);
-                    em.vbo_cap_bytes = alloc_sz;
-                }
-                self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, vbytes);
-
-                self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(em.ibo));
-                if ibytes.len() > em.ibo_cap_bytes {
-                    let alloc_sz = ibytes.len().next_power_of_two();
-                    self.gl.buffer_data_size(
-                        glow::ELEMENT_ARRAY_BUFFER,
-                        alloc_sz as i32,
-                        glow::DYNAMIC_DRAW,
-                    );
-                    em.ibo_cap_bytes = alloc_sz;
-                }
-                self.gl
-                    .buffer_sub_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, 0, ibytes);
-            }
-
-            em.blending.apply(&self.gl);
-            unsafe {
-                self.gl.active_texture(glow::TEXTURE0);
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(gpu_tex.tex));
-                if let Some(ntex) = normal_gpu_tex {
-                    self.gl.active_texture(glow::TEXTURE1);
-                    self.gl.bind_texture(glow::TEXTURE_2D, Some(ntex.tex));
-                }
-                if em.refract
-                    && let Some(btex) = bg_tex
-                {
-                    self.gl.active_texture(glow::TEXTURE3);
-                    self.gl.bind_texture(glow::TEXTURE_2D, Some(btex));
-                }
-            }
-            let c0 = child_mat.col(0);
-            let c1 = child_mat.col(1);
-            self.builtin_particle
-                .set_mat4(&self.gl, "g_ModelViewProjectionMatrix", &mvp);
-            self.builtin_particle.set_vec4(
-                &self.gl,
-                "u_Model2x2",
-                Vec4::new(c0.x, c0.y, c1.x, c1.y),
-            );
-            self.builtin_particle
-                .set_f32(&self.gl, "g_Overbright", em.overbright);
-            self.builtin_particle
-                .set_i32(&self.gl, "u_TexFormat", gpu_tex.format as i32);
-            self.builtin_particle
-                .set_i32(&self.gl, "u_Refract", if em.refract { 1 } else { 0 });
-            self.builtin_particle
-                .set_f32(&self.gl, "g_RefractAmount", em.refract_amount);
-            if let Some(ntex) = normal_gpu_tex {
-                self.builtin_particle.set_i32(&self.gl, "u_NormalMap", 1);
-                self.builtin_particle
-                    .set_i32(&self.gl, "u_Tex1Format", ntex.format as i32);
-                let uv_scale_x = (gpu_tex.tex_width.max(1) as f32 / gpu_tex.img_width.max(1) as f32)
-                    * (ntex.img_width.max(1) as f32 / ntex.tex_width.max(1) as f32);
-                let uv_scale_y = (gpu_tex.tex_height.max(1) as f32
-                    / gpu_tex.img_height.max(1) as f32)
-                    * (ntex.img_height.max(1) as f32 / ntex.tex_height.max(1) as f32);
-                self.builtin_particle.set_vec2(
-                    &self.gl,
-                    "u_NormalUvScale",
-                    Vec2::new(uv_scale_x, uv_scale_y),
-                );
-            } else {
-                self.builtin_particle.set_i32(&self.gl, "u_NormalMap", 0);
-                self.builtin_particle.set_i32(&self.gl, "u_Tex1Format", 0);
-                self.builtin_particle
-                    .set_vec2(&self.gl, "u_NormalUvScale", Vec2::ONE);
-            }
-            self.builtin_particle
-                .set_i32(&self.gl, "u_Cutout", if em.cutout { 1 } else { 0 });
-            self.builtin_particle
-                .set_f32(&self.gl, "g_CutoutStart", em.cutout_start);
-            self.builtin_particle
-                .set_f32(&self.gl, "g_CutoutEnd", em.cutout_end);
-            self.builtin_particle
-                .set_f32(&self.gl, "g_CutoutOpacity", em.cutout_opacity);
-
-            unsafe {
-                self.gl.draw_elements(
-                    glow::TRIANGLES,
-                    em.indices_scratch.len() as i32,
-                    glow::UNSIGNED_INT,
-                    0,
-                );
-                self.gl.bind_vertex_array(None);
-            }
-            self.stats.draw_calls += 1;
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn render_text_layer(
         &mut self,
@@ -3920,37 +4044,17 @@ impl SceneRenderer {
             world_mat.col(0).truncate().length(),
             world_mat.col(1).truncate().length(),
         );
-        let (tex, quad_size, tex_px_size, brightness, has_vis_eff, bake_once, has_baked, changed) = {
+        let (tex, quad_size, inner, blend, tex_px_size, brightness, has_vis_eff, bake_once, has_baked) = {
             let LayerPayload::Text(ref mut text_rt) = self.layers[layer_idx].payload else {
                 return;
             };
-            let eff_pad = if text_rt.effects.is_empty() {
-                Vec2::ZERO
-            } else {
-                text_rt.padding
-            };
-            let changed = text_rt.renderer.update_if_needed(
-                &self.gl,
-                text_str,
-                text_rt.pointsize_default,
-                text_rt.size,
-                world_scale,
-                halign,
-                valign,
-                eff_pad,
-                text_rt.limit_width,
-                text_rt.opaque_bg,
-                text_rt.bg_color,
-            );
+            let changed = text_rt.renderer.update(&self.gl, text_str, &text_rt.style, world_scale);
             if changed {
                 if let Some(old) = text_rt.baked_fbo.take() {
                     self.fbo_pool.release(old);
                 }
             }
-            let sz = Vec2::new(
-                text_rt.renderer.width.max(1) as f32,
-                text_rt.renderer.height.max(1) as f32,
-            );
+            let sz = text_rt.renderer.quad;
             let any_vis = text_rt
                 .effects
                 .iter()
@@ -3959,15 +4063,15 @@ impl SceneRenderer {
             (
                 text_rt.renderer.tex,
                 sz,
+                text_rt.renderer.inner,
+                text_rt.color_blend_mode,
                 (text_rt.renderer.tex_width, text_rt.renderer.tex_height),
                 text_rt.brightness_default,
                 any_vis,
                 text_rt.bake_once,
                 text_rt.baked_fbo.is_some(),
-                changed,
             )
         };
-        let _ = changed;
 
         let color4 = Vec4::new(
             color.x * brightness,
@@ -3975,21 +4079,8 @@ impl SceneRenderer {
             color.z * brightness,
             alpha,
         );
-        // Anchor text box according to WE horizontalalign/verticalalign:
-        // "left" -> [0..+w], "right" -> [-w..0], "center" -> [-w/2..+w/2]
-        // "top" -> [-h..0], "bottom" -> [0..+h], "center" -> [-h/2..+h/2] (Y-up ortho)
-        let ox = match halign.trim().to_ascii_lowercase().as_str() {
-            "left" => quad_size.x * 0.5,
-            "right" => -quad_size.x * 0.5,
-            _ => 0.0,
-        };
-        let oy = match valign.trim().to_ascii_lowercase().as_str() {
-            "top" => -quad_size.y * 0.5,
-            "bottom" => quad_size.y * 0.5,
-            _ => 0.0,
-        };
         let quad_model = world_mat
-            * Mat4::from_translation(Vec3::new(ox, oy, 0.0))
+            * Mat4::from_translation(scripts::text_quad_offset(halign, valign, inner))
             * Mat4::from_scale(Vec3::new(quad_size.x, quad_size.y, 1.0));
 
         if has_vis_eff && bake_once && has_baked {
@@ -4005,7 +4096,7 @@ impl SceneRenderer {
                 vp * quad_model,
                 Vec4::new(brightness, brightness, brightness, alpha),
                 BlendMode::Translucent,
-                0,
+                blend,
             );
             return;
         }
@@ -4016,7 +4107,7 @@ impl SceneRenderer {
                 vp * quad_model,
                 color4,
                 BlendMode::Translucent,
-                0,
+                blend,
             );
             return;
         }
@@ -4038,7 +4129,7 @@ impl SceneRenderer {
                 vp * quad_model,
                 color4,
                 BlendMode::Translucent,
-                0,
+                blend,
             );
             return;
         };
@@ -4094,7 +4185,7 @@ impl SceneRenderer {
             vp * quad_model,
             Vec4::new(brightness, brightness, brightness, alpha),
             BlendMode::Translucent,
-            0,
+            blend,
         );
 
         if bake_once {
@@ -4112,72 +4203,66 @@ impl SceneRenderer {
     }
 
     // ------------------------------------------------------------------------
-    // Lightweight Quarter-Res Bloom Post-Process
+    // Bloom Post-Process
     // ------------------------------------------------------------------------
 
     fn apply_bloom_pass(&mut self) {
-        let bw = (self.render_w / 4).max(1);
-        let bh = (self.render_h / 4).max(1);
-        let Ok(fbo_a) = self.fbo_pool.acquire(&self.gl, bw, bh, false) else {
+        let (qw, qh) = ((self.render_w / 4).max(1), (self.render_h / 4).max(1));
+        let (ew, eh) = ((self.render_w / 8).max(1), (self.render_h / 8).max(1));
+        let Ok(quarter) = self.fbo_pool.acquire(&self.gl, qw, qh, false) else {
             return;
         };
-        let Ok(fbo_b) = self.fbo_pool.acquire(&self.gl, bw, bh, false) else {
-            self.fbo_pool.release(fbo_a);
+        let Ok(eighth_a) = self.fbo_pool.acquire(&self.gl, ew, eh, false) else {
+            self.fbo_pool.release(quarter);
             return;
+        };
+        let Ok(eighth_b) = self.fbo_pool.acquire(&self.gl, ew, eh, false) else {
+            self.fbo_pool.release(quarter);
+            self.fbo_pool.release(eighth_a);
+            return;
+        };
+        let texel = Vec2::new(1.0 / self.render_w as f32, 1.0 / self.render_h as f32);
+        let gl = &self.gl;
+        let draw = |src: glow::Texture, dst: Fbo| unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(dst.fbo));
+            gl.viewport(0, 0, dst.width as i32, dst.height as i32);
+            gl.bind_texture(glow::TEXTURE_2D, Some(src));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
         };
 
         unsafe {
-            self.gl.disable(glow::BLEND);
-            self.gl.bind_vertex_array(Some(self.empty_vao));
+            gl.disable(glow::BLEND);
+            gl.bind_vertex_array(Some(self.empty_vao));
+            gl.active_texture(glow::TEXTURE0);
 
-            // 1. Bright-pass threshold
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo_a.fbo));
-            self.gl.viewport(0, 0, bw as i32, bh as i32);
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl
-                .bind_texture(glow::TEXTURE_2D, Some(self.master_fbo.tex));
-            self.builtin_bloom_thresh.bind(&self.gl);
-            self.builtin_bloom_thresh
-                .set_f32(&self.gl, "u_Threshold", self.bloom_threshold.clamp(0.05, 2.0));
-            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            let bright = &self.builtin_bloom_thresh;
+            bright.bind(gl);
+            bright.set_vec2(gl, "g_TexelSize", texel);
+            bright.set_f32(gl, "g_BloomStrength", self.bloom_strength);
+            bright.set_f32(gl, "g_BloomThreshold", self.bloom_threshold);
+            bright.set_vec3(gl, "g_BloomTint", self.bloom_tint);
+            draw(self.master_fbo.tex, quarter);
 
-            // 2. Horizontal Gaussian blur
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo_b.fbo));
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(fbo_a.tex));
-            self.builtin_bloom_blur.bind(&self.gl);
-            self.builtin_bloom_blur
-                .set_vec2(&self.gl, "u_TexelDir", Vec2::new(1.0 / (bw as f32), 0.0));
-            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            let blur = &self.builtin_bloom_blur;
+            blur.bind(gl);
+            blur.set_vec2(gl, "u_TexelDir", Vec2::new(texel.x * 8.0, 0.0));
+            draw(quarter.tex, eighth_a);
+            blur.set_vec2(gl, "u_TexelDir", Vec2::new(0.0, texel.y * 8.0));
+            draw(eighth_a.tex, eighth_b);
 
-            // 3. Vertical Gaussian blur
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo_a.fbo));
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(fbo_b.tex));
-            self.builtin_bloom_blur
-                .set_vec2(&self.gl, "u_TexelDir", Vec2::new(0.0, 1.0 / (bh as f32)));
-            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
-
-            // 4. Additive composite onto master FBO
-            self.gl
-                .bind_framebuffer(glow::FRAMEBUFFER, Some(self.master_fbo.fbo));
-            self.gl
-                .viewport(0, 0, self.render_w as i32, self.render_h as i32);
-            self.gl.enable(glow::BLEND);
-            self.gl.blend_func(glow::ONE, glow::ONE);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(fbo_a.tex));
-            self.builtin_bloom_combine.bind(&self.gl);
-            let tint_s = self.bloom_tint * (self.bloom_strength.clamp(0.0, 10.0) * 0.25);
-            self.builtin_bloom_combine
-                .set_vec3(&self.gl, "u_TintStrength", tint_s);
-            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
-
-            self.gl.bind_vertex_array(None);
-            self.gl.disable(glow::BLEND);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::ONE, glow::ONE);
+            self.builtin_bloom_combine.bind(gl);
+            draw(eighth_b.tex, self.master_fbo);
+            gl.bind_vertex_array(None);
+            gl.disable(glow::BLEND);
         }
 
         self.stats.draw_calls += 4;
         self.stats.effect_passes += 4;
-        self.fbo_pool.release(fbo_a);
-        self.fbo_pool.release(fbo_b);
+        self.fbo_pool.release(quarter);
+        self.fbo_pool.release(eighth_a);
+        self.fbo_pool.release(eighth_b);
     }
 
     // ------------------------------------------------------------------------
@@ -4199,6 +4284,7 @@ impl SceneRenderer {
                 let ns = self.gl.get_query_parameter_u32(q, glow::QUERY_RESULT);
                 let ms = (ns as f64 / 1_000_000.0) as f32;
                 if ms.is_finite() && ms >= 0.0 {
+                    self.dynamic_effect_scale = self.effect_budget.sample(ms);
                     if self.stats.gpu_time_ms <= 0.0 {
                         self.stats.gpu_time_ms = ms;
                     } else {
@@ -4209,48 +4295,12 @@ impl SceneRenderer {
             }
         }
     }
-
-    fn update_adaptive_budget(&mut self) {
-        let budget = self.perf.gpu_budget_ms.max(1.0);
-        if self.stats.gpu_time_ms > budget {
-            self.dynamic_effect_scale = (self.dynamic_effect_scale * 0.97).max(0.5);
-        } else if self.stats.gpu_time_ms < budget * 0.65 && self.dynamic_effect_scale < 1.0 {
-            self.dynamic_effect_scale = (self.dynamic_effect_scale + 0.005).min(1.0);
-        }
-    }
 }
 
 impl Drop for SceneRenderer {
     fn drop(&mut self) {
         for layer in &mut self.layers {
-            match &mut layer.payload {
-                LayerPayload::Image(img) => {
-                    if let Some(ref puppet) = img.puppet {
-                        puppet.destroy(&self.gl);
-                    }
-                    if let Some(fbo) = img.baked_fbo.take() {
-                        fbo.destroy(&self.gl);
-                    }
-                    for eff in &mut img.effects {
-                        eff.destroy(&self.gl);
-                    }
-                }
-                LayerPayload::Particle(emitters) => {
-                    for em in emitters {
-                        em.destroy(&self.gl);
-                    }
-                }
-                LayerPayload::Text(t) => {
-                    t.renderer.destroy(&self.gl);
-                    if let Some(fbo) = t.baked_fbo.take() {
-                        fbo.destroy(&self.gl);
-                    }
-                    for eff in &mut t.effects {
-                        eff.destroy(&self.gl);
-                    }
-                }
-                LayerPayload::Group => {}
-            }
+            layer.payload.destroy(&self.gl);
         }
         self.fbo_pool.destroy_all(&self.gl);
         self.master_fbo.destroy(&self.gl);
@@ -4263,7 +4313,7 @@ impl Drop for SceneRenderer {
         self.tex_store.destroy_all(&self.gl);
         self.program_cache.destroy_all(&self.gl);
         self.builtin_quad.destroy(&self.gl);
-        self.builtin_particle.destroy(&self.gl);
+        self.particle_gpu.destroy(&self.gl);
         self.builtin_blit.destroy(&self.gl);
         self.builtin_bloom_thresh.destroy(&self.gl);
         self.builtin_bloom_blur.destroy(&self.gl);
@@ -4495,6 +4545,11 @@ fn load_shader_sources(
         Some((vs, fs))
     };
 
+    // A wallpaper ships the effect shaders it was published with as `shaders/effects/*`, and its
+    // constants only fit those. The stock copy inside the effect folder comes second.
+    if let (Ok(vs), Ok(fs)) = (resolver.read_string(&vert_rel), resolver.read_string(&frag_rel)) {
+        return Some((vs, fs));
+    }
     if let Some(ed) = effect_dir {
         let ed_v = format!("{ed}/{vert_rel}");
         let ed_f = format!("{ed}/{frag_rel}");
@@ -4502,7 +4557,6 @@ fn load_shader_sources(
             return Some(pair);
         }
     }
-
     if let Some(pair) = try_pair(&vert_rel, &frag_rel) {
         return Some(pair);
     }
@@ -4574,6 +4628,27 @@ fn resolve_tex_slot(
     user_tex: Option<&JsonValue>,
     prefer_vaapi: bool,
 ) -> TexBinding {
+    let system_tex = user_tex
+        .filter(|ut| ut.get("type").and_then(|v| v.as_str()) == Some("system"))
+        .and_then(|ut| ut.get("name")?.as_str());
+    let media_previous = match system_tex {
+        Some("$mediaThumbnail") => Some(false),
+        Some("$mediaPreviousThumbnail") => Some(true),
+        _ => None,
+    };
+    if let Some(previous) = media_previous {
+        let own = resolve_tex_slot(
+            gl, project, resolver, effect_dir, tex_store, tex_name, None, prefer_vaapi,
+        );
+        let placeholder = match own {
+            TexBinding::Asset(idx) => Some(idx),
+            _ => None,
+        };
+        return tex_store
+            .add_media_slot(gl, previous, placeholder)
+            .map_or(own, TexBinding::Asset);
+    }
+
     // 1. Preset / user custom texture override takes highest priority when non-empty & present on disk!
     if let Some(ut) = user_tex {
         if let Some(ext_path) = resolve_user_texture_path(project, ut) {
@@ -4583,23 +4658,26 @@ fn resolve_tex_slot(
         }
     }
 
-    let Some(name) = tex_name.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+    let Some(raw_name) = tex_name.map(|s| s.trim_matches(|ch| matches!(ch, '\r' | '\n' | '\t')))
+        .filter(|s| !s.trim().is_empty())
+    else {
         return TexBinding::Unbound;
     };
+    let name_trimmed = raw_name.trim();
 
-    if name.eq_ignore_ascii_case("previous") {
+    if name_trimmed.eq_ignore_ascii_case("previous") {
         return TexBinding::Previous;
     }
-    if name.eq_ignore_ascii_case("_rt_FullFrameBuffer")
-        || name.eq_ignore_ascii_case("_rt_MipMappedFrameBuffer")
+    if name_trimmed.eq_ignore_ascii_case("_rt_FullFrameBuffer")
+        || name_trimmed.eq_ignore_ascii_case("_rt_MipMappedFrameBuffer")
     {
         return TexBinding::FullFrameBuffer;
     }
-    if name.starts_with("_rt_") {
-        return TexBinding::NamedFbo(name.to_string());
+    if name_trimmed.starts_with("_rt_") {
+        return TexBinding::NamedFbo(name_trimmed.to_string());
     }
 
-    if let Some(idx) = tex_store.load_asset(gl, resolver, effect_dir, name, prefer_vaapi) {
+    if let Some(idx) = tex_store.load_asset(gl, resolver, effect_dir, raw_name, prefer_vaapi) {
         TexBinding::Asset(idx)
     } else {
         TexBinding::Unbound
@@ -4641,8 +4719,16 @@ fn compile_we_shader(
     let meta = extract_pair_metadata(&vert_src, &frag_src, Some(resolver));
 
     // Apply default textures declared by shader when slot is currently Unbound
+    let mut combo_slot_defaults = Vec::new();
     for (slot, def_tex) in &meta.texture_defaults {
-        if *slot < 9 && matches!(tex_bindings[*slot], TexBinding::Unbound) {
+        if let Some(TexBinding::Asset(idx)) = tex_bindings.get(*slot)
+            && tex_store.media_slots.get(idx).is_some_and(|m| m.placeholder.is_none())
+        {
+            let own = tex_store.load_asset(gl, resolver, effect_dir, def_tex, prefer_vaapi);
+            if let Some(m) = tex_store.media_slots.get_mut(idx) {
+                m.placeholder = own;
+            }
+        } else if *slot < 9 && matches!(tex_bindings[*slot], TexBinding::Unbound) {
             if def_tex.eq_ignore_ascii_case("_rt_FullFrameBuffer")
                 || def_tex.eq_ignore_ascii_case("_rt_MipMappedFrameBuffer")
             {
@@ -4652,10 +4738,11 @@ fn compile_we_shader(
             } else if let Some(idx) =
                 tex_store.load_asset(gl, resolver, effect_dir, def_tex, prefer_vaapi)
             {
-                // Do not auto-enable optional mask combos from default white textures;
-                // only populate non-combo slots so defaults like util/white sample cleanly.
-                let is_combo_slot = meta.texture_combos.iter().any(|(s, _)| s == slot);
-                if !is_combo_slot {
+                // A default texture must not switch on the combo of its slot, but some shaders
+                // sample the slot anyway, so those are bound once the combos are settled.
+                if meta.texture_combos.iter().any(|(s, _)| s == slot) {
+                    combo_slot_defaults.push((*slot, idx));
+                } else {
                     tex_bindings[*slot] = TexBinding::Asset(idx);
                 }
             }
@@ -4668,6 +4755,20 @@ fn compile_we_shader(
             combos
                 .entry(combo_name.to_ascii_uppercase())
                 .or_insert(1);
+        }
+    }
+    for (slot, idx) in combo_slot_defaults {
+        tex_bindings[slot] = TexBinding::Asset(idx);
+    }
+
+    for (slot, components) in &meta.texture_components {
+        if let Some(TexBinding::Asset(idx)) = tex_bindings.get(*slot) {
+            let flags = tex_store.get(*idx).flags;
+            for (channel, combo) in components.iter().enumerate() {
+                if !combo.is_empty() && flags.contains(wpe_formats::TexFlags::component(channel)) {
+                    combos.entry(combo.clone()).or_insert(1);
+                }
+            }
         }
     }
 
@@ -4782,6 +4883,7 @@ fn load_image_layer(
         })
         .unwrap_or_default();
 
+    let mut has_user_texture = false;
     for slot in 0..9usize {
         let tex_name = img
             .instance_textures
@@ -4792,6 +4894,9 @@ fn load_image_layer(
             .get(slot)
             .and_then(|o| o.as_ref())
             .or_else(|| mat_pass.usertextures.get(slot).and_then(|o| o.as_ref()));
+        if slot == 0 {
+            has_user_texture = user_tex.and_then(|ut| resolve_user_texture_path(project, ut)).is_some();
+        }
         tex_bindings[slot] = resolve_tex_slot(
             gl,
             project,
@@ -4804,7 +4909,25 @@ fn load_image_layer(
         );
     }
 
+    let is_quad_shape = img
+        .shape
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("quad"));
     let is_passthrough = model.passthrough || model.fullscreen;
+    let copy_background = img.copy_background;
+    let alpha_writing_disabled = mat_pass
+        .alphawriting
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("disabled"));
+    // a quad shape has no material, its effect draws light straight into the scene
+    let default_blending = if is_quad_shape {
+        BlendMode::Additive
+    } else {
+        BlendMode::from_str(&mat_pass.blending)
+    };
+    if is_quad_shape && matches!(tex_bindings[0], TexBinding::Unbound) {
+        tex_bindings[0] = TexBinding::Asset(tex_store.transparent);
+    }
 
     // Determine layer pixel size
     let size = if model.fullscreen || model.passthrough {
@@ -4813,13 +4936,16 @@ fn load_image_layer(
         } else {
             Vec2::new(ortho_w, ortho_h)
         }
-    } else if img.size.x > 0.0 && img.size.y > 0.0 {
+    } else if (img.size.x > 0.0 && img.size.y > 0.0) || model.solid_layer {
+        // creators hide helper solid layers by giving them a zero size
         img.size
     } else if let (Some(w), Some(h)) = (model.width, model.height)
         && w > 0.0
         && h > 0.0
     {
         Vec2::new(w, h)
+    } else if is_quad_shape {
+        Vec2::new(1000.0, 1000.0)
     } else if let TexBinding::Asset(t0) = tex_bindings[0] {
         let t = tex_store.get(t0);
         if t.gif_width > 0 && t.gif_height > 0 && !t.sprite_frames.is_empty() {
@@ -4827,24 +4953,60 @@ fn load_image_layer(
         } else {
             Vec2::new(t.native_width.max(1) as f32, t.native_height.max(1) as f32)
         }
-    } else if model.solid_layer || img.solid {
-        Vec2::new(ortho_w, ortho_h)
     } else {
         Vec2::new(256.0, 256.0)
     };
 
     // Build shader combos
     let mut combos = mat_pass.combos.clone();
+    if let Some(ov) = img
+        .instance_override
+        .as_ref()
+        .and_then(|v| v.get("combos"))
+        .and_then(|v| v.as_object())
+    {
+        combos.extend(ov.iter().filter_map(|(k, v)| Some((k.clone(), v.as_i64()? as i32))));
+    }
     if let TexBinding::Asset(t0) = tex_bindings[0] {
         if !tex_store.get(t0).sprite_frames.is_empty() {
             combos.entry("SPRITESHEET".into()).or_insert(1);
         }
     }
-    if let Some(ref puppet) = puppet_gpu {
-        if !puppet.mdl.bones.is_empty() && (puppet.mdl.vertex_flags & VFLAG_BLEND_WEIGHTS) != 0 {
-            combos.insert("SKINNING".into(), 1);
-            combos.insert("BONECOUNT".into(), puppet.mdl.bones.len().clamp(1, 128) as i32);
-        }
+    let puppet_composite = puppet_gpu
+        .as_ref()
+        .filter(|p| !img.effects.is_empty() || !p.mdl.clip_masks.is_empty())
+        .and_then(|p| {
+            let tex_store = std::cell::RefCell::new(&mut *tex_store);
+            puppet::PuppetComposite::new(
+                &p.mdl,
+                img.color_blend_mode,
+                |shader, combos| {
+                    compile_we_shader(
+                        gl,
+                        resolver,
+                        effect_index,
+                        disk_cache,
+                        program_cache,
+                        &mut tex_store.borrow_mut(),
+                        None,
+                        shader,
+                        combos,
+                        &mut std::array::from_fn(|_| TexBinding::Unbound),
+                        prefer_vaapi,
+                        shader_errors,
+                        scene_uses_audio,
+                    )
+                },
+                |mask| tex_store.borrow_mut().load_asset(gl, resolver, None, mask, prefer_vaapi),
+            )
+        });
+    if let Some(ref puppet) = puppet_gpu
+        && puppet_composite.is_none()
+    {
+        combos.extend(puppet::skinning_combos(&puppet.mdl));
+    }
+    if !img.effects.is_empty() {
+        combos.insert("PRELIGHTING".into(), 1);
     }
     // Only apply BLENDMODE in the base shader when there are NO attached effects;
     // when effects are present, BLENDMODE is applied at the final composite onto master FBO!
@@ -4917,19 +5079,26 @@ fn load_image_layer(
     );
 
     ImageLayerRuntime {
+        solid_layer: model.solid_layer,
+        has_user_texture,
         size,
         alignment: img.alignment.clone(),
         fullscreen: model.fullscreen,
         passthrough: is_passthrough,
+        copy_background,
+        alpha_writing_disabled,
+        is_sprite: img.sprite,
+        camera_relative: img.camera_relative,
         color_blend_mode: img.color_blend_mode,
         brightness_default: img.brightness.resolve(props),
-        blending: BlendMode::from_str(&mat_pass.blending),
+        blending: default_blending,
         program,
         using_fallback_shader,
         textures: tex_bindings,
         constants,
         animated_constants,
         puppet: puppet_gpu,
+        puppet_composite,
         effects,
         bake_once: false,
         baked_fbo: None,
@@ -4965,7 +5134,24 @@ fn load_object_effects(
             .and_then(|p| p.to_str())
             .filter(|s| !s.is_empty());
 
-        let eff_data = EffectData::load(resolver, &eff_norm).unwrap_or_default();
+        let mut eff_data = EffectData::load(resolver, &eff_norm).unwrap_or_default();
+        // Combos are set per pass but `conditions` look at the whole effect.
+        let effect_combos: AHashMap<String, i32> = eff_data
+            .passes
+            .iter()
+            .map(|p| &p.combos)
+            .chain(eff.passes.iter().map(|p| &p.combos))
+            .flatten()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        eff_data.fbos.retain(|f| f.conditions.hold(&effect_combos));
+        for pass in &mut eff_data.passes {
+            pass.bind.retain(|b| b.conditions.hold(&effect_combos));
+            if !pass.conditions.hold(&effect_combos) {
+                // Overrides and scripts address passes by index, so a pass is never removed.
+                pass.command = Some("skip".to_string());
+            }
+        }
         let mut compiled_passes = Vec::with_capacity(eff_data.passes.len());
         let mut eff_uses_full_fb = false;
         let mut eff_uses_composite_fbo = false;
@@ -4980,6 +5166,7 @@ fn load_object_effects(
                     target: ep.target.clone(),
                     program: None,
                     blending: BlendMode::Normal,
+                    alpha_writing_disabled: false,
                     textures: std::array::from_fn(|_| TexBinding::Unbound),
                     constants: AHashMap::new(),
                     animated_constants: Vec::new(),
@@ -5110,6 +5297,10 @@ fn load_object_effects(
                 target: ep.target.clone(),
                 program: prog,
                 blending: BlendMode::from_str(&mat_pass.blending),
+                alpha_writing_disabled: mat_pass
+                    .alphawriting
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("disabled")),
                 textures: tex_bindings,
                 constants,
                 animated_constants,
@@ -5222,189 +5413,6 @@ fn apply_effect_binds(slots: &mut [TexBinding; 9], ep: &EffectPass) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_particle_layer(
-    gl: &glow::Context,
-    resolver: &AssetResolver,
-    props: &UserProperties,
-    perf: &PerfConfig,
-    tex_store: &mut TexStore,
-    pobj: &wpe_formats::ParticleObject,
-    prefer_vaapi: bool,
-    scene_uses_audio: &mut bool,
-) -> Vec<ParticleEmitterRuntime> {
-    let def = if let Some(ref ppath) = pobj.particle_path {
-        match ParticleDef::load(resolver, ppath) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(particle = %ppath, error = %e, "failed loading particle def");
-                return Vec::new();
-            }
-        }
-    } else if let Some(ref inline) = pobj.inline_particle {
-        match ParticleDef::from_json(inline) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(error = %e, "failed parsing inline particle def");
-                return Vec::new();
-            }
-        }
-    } else {
-        return Vec::new();
-    };
-
-    let overrides = ResolvedInstanceOverride::from_override(&pobj.instance_override, props);
-    let mut out = Vec::new();
-    build_particle_emitter_recursive(
-        gl,
-        resolver,
-        props,
-        perf,
-        tex_store,
-        def,
-        overrides,
-        pobj.instance_override.override_texture.as_deref(),
-        Vec3::ZERO,
-        Vec3::ONE,
-        prefer_vaapi,
-        scene_uses_audio,
-        0,
-        &mut out,
-    );
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_particle_emitter_recursive(
-    gl: &glow::Context,
-    resolver: &AssetResolver,
-    props: &UserProperties,
-    perf: &PerfConfig,
-    tex_store: &mut TexStore,
-    def: ParticleDef,
-    overrides: ResolvedInstanceOverride,
-    override_tex: Option<&str>,
-    local_offset: Vec3,
-    local_scale: Vec3,
-    prefer_vaapi: bool,
-    scene_uses_audio: &mut bool,
-    depth: usize,
-    out: &mut Vec<ParticleEmitterRuntime>,
-) {
-    // Check if any emitter uses audio reactivity
-    for em in &def.emitters {
-        match em {
-            wpe_formats::ParticleEmitter::BoxRandom(b) if b.audio_mode != 0 => {
-                *scene_uses_audio = true;
-            }
-            wpe_formats::ParticleEmitter::SphereRandom(s) if s.audio_mode != 0 => {
-                *scene_uses_audio = true;
-            }
-            _ => {}
-        }
-    }
-
-    let mat = MaterialData::load(resolver, &def.material).unwrap_or_default();
-    let pass = mat.passes.first().cloned().unwrap_or_else(|| MaterialPass {
-        blending: "translucent".to_string(),
-        ..Default::default()
-    });
-    let blending = BlendMode::from_str(&pass.blending);
-
-    let tex_name = override_tex.or_else(|| pass.textures.first().and_then(|t| t.as_deref()));
-    let tex_idx = tex_name
-        .and_then(|n| tex_store.load_asset(gl, resolver, None, n, prefer_vaapi))
-        .unwrap_or(tex_store.white);
-    let sprite_uv_rects = tex_store.get(tex_idx).sprite_uv_rects();
-
-    let refract = pass.combos.get("REFRACT").copied().unwrap_or(0) != 0;
-    let normal_tex_idx = if refract {
-        pass.textures
-            .get(1)
-            .and_then(|t| t.as_deref())
-            .filter(|n| !n.is_empty())
-            .and_then(|n| tex_store.load_asset(gl, resolver, None, n, prefer_vaapi))
-    } else {
-        None
-    };
-
-    let overbright = pass
-        .constantshadervalues
-        .get("ui_editor_properties_overbright")
-        .or_else(|| pass.constantshadervalues.get("overbright"))
-        .map(|dv| dv.resolve(props).as_f32())
-        .unwrap_or(1.0);
-    let refract_amount = pass
-        .constantshadervalues
-        .get("ui_editor_properties_refract_amount")
-        .or_else(|| pass.constantshadervalues.get("refract_amount"))
-        .map(|dv| dv.resolve(props).as_f32())
-        .unwrap_or(0.05);
-    let cutout = pass.combos.get("CUTOUT").copied().unwrap_or(0) != 0;
-    let cutout_start = pass
-        .constantshadervalues
-        .get("ui_editor_properties_cutout_start")
-        .map(|dv| dv.resolve(props).as_f32())
-        .unwrap_or(0.1);
-    let cutout_end = pass
-        .constantshadervalues
-        .get("ui_editor_properties_cutout_end")
-        .map(|dv| dv.resolve(props).as_f32())
-        .unwrap_or(0.2);
-    let cutout_opacity = pass
-        .constantshadervalues
-        .get("ui_editor_properties_cutout_opacity")
-        .map(|dv| dv.resolve(props).as_f32())
-        .unwrap_or(1.0);
-
-    let children = def.children.clone();
-    let system = ParticleSystem::new(def, overrides, perf.max_particles_per_emitter);
-
-    if let Ok(rt) = ParticleEmitterRuntime::new(
-        gl,
-        system,
-        blending,
-        tex_idx,
-        normal_tex_idx,
-        sprite_uv_rects,
-        overbright,
-        refract,
-        refract_amount,
-        cutout,
-        cutout_start,
-        cutout_end,
-        cutout_opacity,
-        local_offset,
-        local_scale,
-    ) {
-        out.push(rt);
-    }
-
-    // Load child particle systems (capped at depth 2)
-    if depth < 2 {
-        for child in children {
-            if let Ok(child_def) = ParticleDef::load(resolver, &child.name) {
-                build_particle_emitter_recursive(
-                    gl,
-                    resolver,
-                    props,
-                    perf,
-                    tex_store,
-                    child_def,
-                    overrides,
-                    None,
-                    local_offset + child.origin,
-                    local_scale * child.scale,
-                    prefer_vaapi,
-                    scene_uses_audio,
-                    depth + 1,
-                    out,
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn load_text_layer(
     gl: &glow::Context,
     project: &ProjectInfo,
@@ -5415,34 +5423,12 @@ fn load_text_layer(
     program_cache: &mut ProgramCache,
     _fallback_quad: &Rc<GlProgram>,
     tobj: &TextObject,
-    layer_scale: Vec2,
     prefer_vaapi: bool,
     shader_errors: &mut u32,
     scene_uses_audio: &mut bool,
 ) -> Result<TextLayerRuntime> {
     let props = &project.properties;
-    let mut renderer = TextRenderer::new(gl, resolver, &tobj.font)?;
-    let init_text = tobj.text.resolve(props);
-    let pointsize = tobj.pointsize.resolve(props);
-    let eff_pad = if tobj.effects.is_empty() {
-        Vec2::ZERO
-    } else {
-        tobj.padding_xy
-    };
-    renderer.update_if_needed(
-        gl,
-        &init_text,
-        pointsize,
-        tobj.size,
-        layer_scale,
-        &tobj.horizontal_align,
-        &tobj.vertical_align,
-        eff_pad,
-        tobj.limit_width,
-        tobj.opaque_background,
-        tobj.background_color,
-    );
-
+    let renderer = TextRenderer::new(gl, resolver, &tobj.font)?;
     let effects = load_object_effects(
         gl,
         project,
@@ -5459,12 +5445,10 @@ fn load_text_layer(
 
     Ok(TextLayerRuntime {
         renderer,
-        pointsize_default: pointsize,
-        size: tobj.size,
-        padding: tobj.padding_xy,
-        limit_width: tobj.limit_width,
-        opaque_bg: tobj.opaque_background,
-        bg_color: tobj.background_color,
+        font: tobj.font.clone(),
+        // filled in by `scripts::init_text`
+        style: TextStyle::default(),
+        color_blend_mode: tobj.color_blend_mode,
         brightness_default: tobj.brightness.resolve(props),
         effects,
         bake_once: false,
@@ -5477,10 +5461,19 @@ fn register_scene_scripts(
     objects: &[SceneObject],
     props: &UserProperties,
     scene_uses_audio: &mut bool,
+    scene_uses_media: &mut bool,
 ) {
     let mut check_audio = |src: &str| {
         if src.contains("registerAudioBuffers") {
             *scene_uses_audio = true;
+        }
+        if src.contains("mediaPropertiesChanged")
+            || src.contains("mediaPlaybackChanged")
+            || src.contains("mediaTimelineChanged")
+            || src.contains("mediaThumbnailChanged")
+            || src.contains("mediaStatusChanged")
+        {
+            *scene_uses_media = true;
         }
     };
 
@@ -5518,9 +5511,10 @@ fn register_scene_scripts(
                 ScriptTarget::LayerAngles(idx),
                 &sb.source,
                 &sb.properties,
-                ScriptValue::Vec3(obj.angles.resolve(props)),
+                ScriptValue::Vec3(obj.angles.resolve(props) * (180.0 / std::f32::consts::PI)),
             );
         }
+        scripts::register_property_scripts(engine, idx, obj, props, &mut check_audio);
         if let Some(ref sb) = obj.parallax_depth.script {
             check_audio(&sb.source);
             engine.register_script(
@@ -5705,7 +5699,7 @@ fn register_effect_scripts(
             for (uname, dv) in &pass.constant_shader_values {
                 if let Some(ref sb) = dv.script {
                     check_audio(&sb.source);
-                    let init_sv = shader_value_to_script_value(&dv.resolve(props));
+                    let init_sv = scripts::shader_value_to_script_value(&dv.resolve(props));
                     engine.register_script(
                         ScriptTarget::ShaderUniform {
                             layer_idx,
@@ -5720,16 +5714,6 @@ fn register_effect_scripts(
                 }
             }
         }
-    }
-}
-
-fn shader_value_to_script_value(v: &ShaderValue) -> ScriptValue {
-    match *v {
-        ShaderValue::Float(f) => ScriptValue::Float(f),
-        ShaderValue::Int(i) => ScriptValue::Int(i as i64),
-        ShaderValue::Vec2(v) => ScriptValue::Vec2(v),
-        ShaderValue::Vec3(v) => ScriptValue::Vec3(v),
-        ShaderValue::Vec4(v) => ScriptValue::Vec4(v),
     }
 }
 

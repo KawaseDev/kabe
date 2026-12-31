@@ -167,3 +167,22 @@ pub fn curl_noise3d(p: Vec3) -> Vec3 {
     // Scale to roughly unit amplitude for particle turbulence.
     Vec3::new(gc.y - gb.z, ga.z - gc.x, gb.x - ga.y) * 0.25
 }
+
+/// Independent fractal noise per axis, each roughly in `-1..1`.
+pub fn fbm3d(p: Vec3, octaves: u32) -> Vec3 {
+    let mut sum = Vec3::ZERO;
+    let (mut amplitude, mut frequency, mut total) = (1.0, 1.0, 0.0);
+    for _ in 0..octaves {
+        let q = p * frequency;
+        sum += amplitude
+            * Vec3::new(
+                simplex3d(q),
+                simplex3d(q + Vec3::new(31.4, -47.8, 12.7)),
+                simplex3d(q + Vec3::new(-93.1, 19.6, -61.2)),
+            );
+        total += amplitude;
+        amplitude *= 0.5;
+        frequency *= 2.0;
+    }
+    sum / total
+}

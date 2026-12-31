@@ -12,11 +12,12 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use tracing::{debug, trace, warn};
 
+use crate::wake::Waker;
+
 /// Default minimum interval between `cursorpos` IPC polls (~30 Hz).
 pub const DEFAULT_CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(33);
 
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_millis(400);
-const SOCKET2_POLL_TIMEOUT_MS: i32 = 200;
 
 /// Per-monitor state tracked via Hyprland IPC.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +115,7 @@ pub struct HyprlandTracker {
     state: Arc<RwLock<SharedHyprState>>,
     cursor: Mutex<CursorCache>,
     stop_flag: Arc<AtomicBool>,
+    stop_waker: Option<Waker>,
     listener_thread: Option<JoinHandle<()>>,
 }
 
@@ -122,7 +124,8 @@ impl HyprlandTracker {
     /// state query, and spawn a low-overhead background listener on `.socket2.sock`.
     ///
     /// Never fails when Hyprland is absent — simply enters graceful fallback mode.
-    pub fn connect(fullscreen_pause: bool) -> Self {
+    /// `on_change` is woken whenever the tracked state changes.
+    pub fn connect(fullscreen_pause: bool, on_change: Waker) -> Self {
         let fullscreen_flag = Arc::new(AtomicBool::new(fullscreen_pause));
         let state = Arc::new(RwLock::new(SharedHyprState::default()));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -140,6 +143,7 @@ impl HyprlandTracker {
                 state,
                 cursor,
                 stop_flag,
+                stop_waker: None,
                 listener_thread: None,
             };
         };
@@ -163,12 +167,15 @@ impl HyprlandTracker {
         let thread_state = Arc::clone(&state);
         let thread_stop = Arc::clone(&stop_flag);
 
-        let listener_thread = thread::Builder::new()
-            .name("wpe-hypr-ipc".to_string())
-            .spawn(move || {
-                run_socket2_listener(thread_cmd, thread_event, thread_state, thread_stop);
-            })
-            .ok();
+        let stop_waker = Waker::new().ok();
+        let listener_thread = stop_waker.clone().and_then(|stop_waker| {
+            thread::Builder::new()
+                .name("wpe-hypr-ipc".to_string())
+                .spawn(move || {
+                    run_socket2_listener(thread_cmd, thread_event, thread_state, thread_stop, stop_waker, on_change);
+                })
+                .ok()
+        });
 
         Self {
             available: true,
@@ -177,6 +184,7 @@ impl HyprlandTracker {
             state,
             cursor,
             stop_flag,
+            stop_waker,
             listener_thread,
         }
     }
@@ -256,7 +264,7 @@ impl HyprlandTracker {
         let Some(ref cmd_sock) = self.cmd_socket else {
             return Ok(());
         };
-        refresh_state_from_socket(cmd_sock, &self.state)
+        refresh_state_from_socket(cmd_sock, &self.state).map(|_| ())
     }
 
     /// Return the last cached cursor position without performing socket I/O.
@@ -375,6 +383,9 @@ impl HyprlandTracker {
 impl Drop for HyprlandTracker {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        if let Some(waker) = &self.stop_waker {
+            waker.wake();
+        }
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
@@ -429,7 +440,7 @@ pub fn query_socket(socket_path: &Path, command: &str) -> Result<String> {
 fn refresh_state_from_socket(
     cmd_sock: &Path,
     shared: &Arc<RwLock<SharedHyprState>>,
-) -> Result<()> {
+) -> Result<bool> {
     let monitors_json = query_socket(cmd_sock, "j/monitors")?;
     let clients_json = query_socket(cmd_sock, "j/clients")?;
     let active_ws_id = query_socket(cmd_sock, "j/activeworkspace")
@@ -438,11 +449,13 @@ fn refresh_state_from_socket(
 
     let monitors = parse_monitors_and_clients_json(&monitors_json, &clients_json)?;
 
+    let mut changed = false;
     if let Ok(mut guard) = shared.write() {
+        changed = guard.monitors != monitors;
         guard.monitors = monitors;
         guard.active_workspace_id = active_ws_id;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn run_socket2_listener(
@@ -450,6 +463,8 @@ fn run_socket2_listener(
     event_sock: PathBuf,
     state: Arc<RwLock<SharedHyprState>>,
     stop: Arc<AtomicBool>,
+    stop_waker: Waker,
+    on_change: Waker,
 ) {
     let mut read_buf = [0u8; 4096];
     let mut pending = String::new();
@@ -470,24 +485,25 @@ fn run_socket2_listener(
         }
         let fd = stream.as_raw_fd();
         pending.clear();
+        // catch up on what happened before the event stream was connected
+        if let Ok(true) = refresh_state_from_socket(&cmd_sock, &state) {
+            on_change.wake();
+        }
 
         while !stop.load(Ordering::Acquire) {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let mut fds = [
+                libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: stop_waker.fd(), events: libc::POLLIN, revents: 0 },
+            ];
 
-            let rc = unsafe { libc::poll(&mut pfd, 1, SOCKET2_POLL_TIMEOUT_MS) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            let pfd = fds[0];
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
                     continue;
                 }
                 break;
-            }
-            if rc == 0 {
-                continue;
             }
             if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
                 break;
@@ -528,8 +544,10 @@ fn run_socket2_listener(
             }
 
             if need_refresh {
-                if let Err(err) = refresh_state_from_socket(&cmd_sock, &state) {
-                    trace!(error = %err, "Hyprland state refresh after socket2 event failed");
+                match refresh_state_from_socket(&cmd_sock, &state) {
+                    Ok(true) => on_change.wake(),
+                    Ok(false) => {}
+                    Err(err) => trace!(error = %err, "Hyprland state refresh after socket2 event failed"),
                 }
             }
 

@@ -8,11 +8,14 @@
 
 pub mod runtime;
 pub mod scene_bridge;
+pub mod timeline;
 pub mod transform;
 
-pub use runtime::{ScriptEngine, ScriptRuntimeStats};
+pub use runtime::{MediaInfo, MediaThumbnail, ScriptEngine, ScriptRuntimeStats};
 pub use scene_bridge::{
-    LayerDirtyFlags, ScriptAnimLayerState, ScriptEffectState, ScriptLayerState, ScriptSceneState,
+    LayerDirtyFlags, ScriptAnimLayerState, ScriptAttachment, ScriptClip, ScriptEffectState, ScriptLayerKind,
+    ScriptLayerState, ScriptSceneState,
     ScriptTarget, ScriptTexAnimState, ScriptValue, ScriptVideoState,
 };
+pub use timeline::{ScriptTimeline, TimelineKey, TimelineMode};
 pub use transform::{SCRIPT_HOOKS, TransformedScript, transform_module, transform_script};

@@ -11,3 +11,4 @@ serde.workspace = true
 serde_json.workspace = true
 glam.workspace = true
 ahash.workspace = true
+libc.workspace = true

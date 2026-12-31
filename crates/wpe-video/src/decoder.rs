@@ -23,9 +23,11 @@ struct WpeVideoInfoC {
     hw_accel: i32,
     hw_backend: i32,
     codec_name: [c_char; 64],
+    duration: f64,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WpeFrameMetaC {
     width: u32,
     height: u32,
@@ -71,6 +73,8 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> *mut WpeVideoCtx;
 
+    fn wpe_vid_header_duration(path: *const c_char) -> f64;
+
     fn wpe_vid_open_memory(
         data: *const u8,
         len: usize,
@@ -80,6 +84,8 @@ unsafe extern "C" {
     ) -> *mut WpeVideoCtx;
 
     fn wpe_vid_get_info(ctx: *const WpeVideoCtx, out_info: *mut WpeVideoInfoC) -> i32;
+
+    fn wpe_vid_seek(ctx: *mut WpeVideoCtx, seconds: f64) -> i32;
 
     fn wpe_vid_set_max_output_size(ctx: *mut WpeVideoCtx, max_w: u32, max_h: u32);
 
@@ -105,7 +111,25 @@ unsafe extern "C" {
         err_buf_len: usize,
     ) -> i32;
 
+    fn wpe_vid_get_yuv(
+        ctx: *mut WpeVideoCtx,
+        out: *mut WpeYuvDescC,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> i32;
+
     fn wpe_vid_close(ctx: *mut WpeVideoCtx);
+}
+
+#[repr(C)]
+struct WpeYuvDescC {
+    width: u32,
+    height: u32,
+    data: [*const u8; 3],
+    stride: [i32; 3],
+    num_planes: i32,
+    full_range: i32,
+    matrix: i32,
 }
 
 fn c_err_to_string(buf: &[c_char]) -> String {
@@ -155,6 +179,8 @@ pub struct VideoInfo {
     pub codec_name: String,
     pub hw_accel: bool,
     pub hw_backend: HwBackend,
+    /// `0.0` when the container does not say.
+    pub duration_sec: f64,
 }
 
 /// Plane layout metadata within a zero-copy [`DmaBufFrame`].
@@ -243,6 +269,17 @@ impl DecodedFrame {
     }
 }
 
+/// The planes of a CPU frame as the decoder left them, 4:2:0 with one (NV12) or two chroma planes.
+pub struct YuvFrame<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes and stride of each plane.
+    pub planes: Vec<(&'a [u8], u32)>,
+    pub full_range: bool,
+    /// Colour matrix as a BT number: 601, 709 or 2020.
+    pub matrix: i32,
+}
+
 /// Hardware-accelerated (VA-API zero-copy DMABUF) video decoder with automatic
 /// multithreaded software fallback and seamless looping.
 pub struct VideoDecoder {
@@ -250,6 +287,7 @@ pub struct VideoDecoder {
     // Kept alive & address-stable for the lifetime of `ctx` when opened from memory.
     // `Drop::drop` closes `ctx` BEFORE this field is dropped.
     _memory_buf: Option<Pin<Box<[u8]>>>,
+    current: Option<WpeFrameMetaC>,
 }
 
 // SAFETY: Each `VideoDecoder` owns its FFmpeg/VA-API context exclusively with
@@ -268,6 +306,13 @@ impl Drop for VideoDecoder {
 }
 
 impl VideoDecoder {
+    /// Length in seconds from the container header, without opening a decoder.
+    pub fn header_duration(path: &Path) -> Option<f64> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let duration = unsafe { wpe_vid_header_duration(c_path.as_ptr()) };
+        (duration > 0.0).then_some(duration)
+    }
+
     /// Open a video file from disk. When `prefer_vaapi` is true, attempts
     /// AMD/Intel/Mesa VA-API hardware decode on `/dev/dri/renderD128` and
     /// gracefully falls back to CPU decode if unavailable.
@@ -296,6 +341,7 @@ impl VideoDecoder {
         let decoder = Self {
             ctx,
             _memory_buf: None,
+            current: None,
         };
         let info = decoder.info();
         debug!(
@@ -342,6 +388,7 @@ impl VideoDecoder {
         let decoder = Self {
             ctx,
             _memory_buf: Some(pinned),
+            current: None,
         };
         let info = decoder.info();
         debug!(
@@ -365,6 +412,7 @@ impl VideoDecoder {
             hw_accel: 0,
             hw_backend: 0,
             codec_name: [0; 64],
+            duration: 0.0,
         };
 
         let rc = unsafe { wpe_vid_get_info(self.ctx, &mut raw) };
@@ -376,6 +424,7 @@ impl VideoDecoder {
                 codec_name: "unknown".to_string(),
                 hw_accel: false,
                 hw_backend: HwBackend::None,
+                duration_sec: 0.0,
             };
         }
 
@@ -390,6 +439,15 @@ impl VideoDecoder {
             codec_name,
             hw_accel: raw.hw_accel != 0,
             hw_backend: HwBackend::from_raw(raw.hw_backend),
+            duration_sec: raw.duration,
+        }
+    }
+
+    /// Continue at the keyframe at or before `seconds`.
+    pub fn seek(&mut self, seconds: f64) {
+        // SAFETY: `ctx` is valid for the lifetime of the decoder.
+        if unsafe { wpe_vid_seek(self.ctx, seconds) } != 0 {
+            warn!(seconds, "could not seek in video texture");
         }
     }
 
@@ -407,9 +465,22 @@ impl VideoDecoder {
     /// zero-copy [`DmaBufFrame`] when VA-API is active, or RGBA8 (hardware-decoded
     /// via NVDEC on NVIDIA or software CPU otherwise).
     pub fn next_frame_dmabuf(&mut self) -> Result<DecodedFrame> {
-        let meta = self.decode_next_raw()?;
+        self.advance()?;
+        self.current_frame(true)
+    }
 
-        if meta.is_hw_vaapi != 0 {
+    /// Decode the next frame without converting or exporting it, returns how long it lasts in seconds.
+    pub fn advance(&mut self) -> Result<f64> {
+        let meta = self.decode_next_raw()?;
+        self.current = Some(meta);
+        Ok(meta.duration_sec)
+    }
+
+    /// The frame [`Self::advance`] stopped at, as DMABUF where possible and allowed.
+    pub fn current_frame(&mut self, allow_dmabuf: bool) -> Result<DecodedFrame> {
+        let meta = self.current.context("no frame decoded yet")?;
+
+        if allow_dmabuf && meta.is_hw_vaapi != 0 {
             match self.export_current_dmabuf(&meta) {
                 Ok(dmabuf) => return Ok(DecodedFrame::DmaBuf(dmabuf)),
                 Err(err) => {
@@ -430,6 +501,41 @@ impl VideoDecoder {
             data,
             pts_sec: meta.pts_sec,
             duration_sec: meta.duration_sec,
+        })
+    }
+
+    /// The raw planes of the frame [`Self::advance`] stopped at, for conversion on the GPU.
+    pub fn current_planes(&mut self) -> Result<YuvFrame<'_>> {
+        let mut desc = WpeYuvDescC {
+            width: 0,
+            height: 0,
+            data: [std::ptr::null(); 3],
+            stride: [0; 3],
+            num_planes: 0,
+            full_range: 0,
+            matrix: 0,
+        };
+        let mut err_buf = [0 as c_char; 256];
+        let rc = unsafe { wpe_vid_get_yuv(self.ctx, &mut desc, err_buf.as_mut_ptr(), err_buf.len()) };
+        if rc != 0 {
+            bail!("YUV frame unavailable: {}", c_err_to_string(&err_buf));
+        }
+
+        let mut planes = Vec::with_capacity(3);
+        for i in 0..desc.num_planes as usize {
+            let rows = if i == 0 { desc.height } else { desc.height.div_ceil(2) };
+            let stride = u32::try_from(desc.stride[i]).context("bottom-up video frame")?;
+            // SAFETY: libavutil frame planes hold `stride * rows` bytes and stay alive until the
+            // decoder is used again, which needs `&mut self`.
+            let bytes = unsafe { std::slice::from_raw_parts(desc.data[i], stride as usize * rows as usize) };
+            planes.push((bytes, stride));
+        }
+        Ok(YuvFrame {
+            width: desc.width,
+            height: desc.height,
+            planes,
+            full_range: desc.full_range != 0,
+            matrix: desc.matrix,
         })
     }
 

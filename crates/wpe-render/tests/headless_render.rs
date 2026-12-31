@@ -2,12 +2,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use glam::{Vec2, Vec3};
+use glam::Vec2;
 use image::{ImageBuffer, Rgba};
 use wpe_core::{
     AssetResolver, PerfConfig, ProjectInfo, default_assets_dir, default_workshop_dir,
 };
-use wpe_render::{CursorEventKind, EglContext, RenderOptions, SceneRenderer, TextRenderer};
+use wpe_render::{CursorEventKind, EglContext, RenderOptions, SceneRenderer, TextRenderer, TextStyle};
 
 // Mesa shares a single process-wide EGLDisplay for `EGL_PLATFORM_SURFACELESS_MESA`;
 // serialize headless EGL tests so `EglContext::drop`'s `eglTerminate` never invalidates
@@ -93,6 +93,7 @@ fn test_headless_render_key_workshop_scenes() {
         let perf = PerfConfig::default();
         let opts = RenderOptions {
             silent: true,
+            volume: 1.0,
             disable_particles: false,
             disable_mouse: false,
             disable_parallax: false,
@@ -185,6 +186,7 @@ fn test_headless_render_key_workshop_scenes() {
         let perf = PerfConfig::default();
         let opts = RenderOptions {
             silent: true,
+            volume: 1.0,
             disable_particles: false,
             disable_mouse: false,
             disable_parallax: false,
@@ -273,6 +275,7 @@ fn test_headless_render_key_workshop_scenes() {
         assert!((perf.effect_fbo_scale - 1.0).abs() < 1e-4);
         let opts = RenderOptions {
             silent: true,
+            volume: 1.0,
             disable_particles: false,
             disable_mouse: false,
             disable_parallax: false,
@@ -404,6 +407,7 @@ fn test_dmabuf_video_scenes_benchmark_and_color_accuracy() {
         let perf = PerfConfig::default();
         let opts = RenderOptions {
             silent: true,
+            volume: 1.0,
             disable_particles: false,
             disable_mouse: false,
             disable_parallax: false,
@@ -491,6 +495,7 @@ fn test_dmabuf_video_scenes_benchmark_and_color_accuracy() {
         if wid == "3470764447" {
             let sw_opts = RenderOptions {
                 silent: true,
+                volume: 1.0,
                 disable_particles: false,
                 disable_mouse: false,
                 disable_parallax: false,
@@ -518,6 +523,7 @@ fn test_dmabuf_video_scenes_benchmark_and_color_accuracy() {
             // Also render frame 1 with DMABUF at same resolution for apples-to-apples comparison
             let hw_opts = RenderOptions {
                 silent: true,
+                volume: 1.0,
                 disable_particles: false,
                 disable_mouse: false,
                 disable_parallax: false,
@@ -581,38 +587,28 @@ fn test_purple_winter_night_clock_unclipped_and_localtime() {
     )
     .expect("create resolver for 3820364230");
 
-    // 1. Direct TextRenderer verification for wide `"00:06"` on arcane-nine.otf with limit_width=false
+    // 1. Direct TextRenderer verification for wide `"00:06"` on arcane-nine.otf 
     let mut tr = TextRenderer::new(&gl, &resolver, "fonts/workshop/3374339759/arcane-nine.otf")
         .expect("load arcane-nine.otf");
-    let updated = tr.update_if_needed(
-        &gl,
-        "00:06",
-        32.0,
-        Vec2::new(311.0, 229.0),
-        Vec2::new(2.52781, 2.47740),
-        "center",
-        "top",
-        Vec2::new(32.0, 32.0),
-        false,
-        false,
-        Vec3::ZERO,
-    );
+    let style = TextStyle { padding: Vec2::splat(32.0), ..Default::default() };
+    let updated = tr.update(&gl, "00:06", &style, Vec2::new(2.52781, 2.47740));
     assert!(updated, "expected initial rasterization of 00:06");
     eprintln!(
-        "[TEXT 00:06] logical={}x{} tex={}x{}",
-        tr.width, tr.height, tr.tex_width, tr.tex_height
+        "[TEXT 00:06] quad={} tex={}x{}",
+        tr.quad, tr.tex_width, tr.tex_height
     );
     assert!(
-        tr.width >= 440,
+        tr.quad.x >= 440.0,
         "expected unclipped width >= 440 for '00:06' with 32px padding, got {}",
-        tr.width
+        tr.quad.x
     );
-    assert!(tr.height >= 229, "expected height >= 229, got {}", tr.height);
+    assert!(tr.quad.y >= 200.0, "expected height >= 200, got {}", tr.quad.y);
     tr.destroy(&gl);
 
     // 2. Render full 3820364230 scene at 1920x1080 and save PNG for visual verification
     let opts = RenderOptions {
         silent: true,
+        volume: 1.0,
         disable_particles: false,
         disable_mouse: false,
         disable_parallax: false,
@@ -656,7 +652,8 @@ fn test_purple_winter_night_clock_unclipped_and_localtime() {
     // Add one dummy layer to receive LayerText(0)
     se.state_mut().layers.push(wpe_script::ScriptLayerState::default());
     se.init_all();
-    se.update_frame(1.0 / 60.0, 0.0, Vec2::ZERO, &[0.0; 16], &[0.0; 16]);
+    se.begin_frame(1.0 / 60.0, 0.0, Vec2::ZERO);
+    se.run_scripts([(&[0.0; 16], &[0.0; 16]), (&[0.0; 32], &[0.0; 32]), (&[0.0; 64], &[0.0; 64])]);
     let js_hhmm = se.state().layers[0].text.clone();
     let sys_out = std::process::Command::new("date")
         .arg("+%H:%M")

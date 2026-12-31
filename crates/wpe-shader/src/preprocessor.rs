@@ -1,7 +1,9 @@
 use ahash::{AHashMap, AHashSet};
 use wpe_core::AssetResolver;
 
+use crate::macros::MacroTable;
 use crate::metadata::{parse_metadata, ShaderMetadata};
+use crate::typefix::strip_comments_and_precision;
 
 const MAX_INCLUDE_DEPTH: usize = 32;
 
@@ -44,6 +46,40 @@ pub fn resolve_include(
         if let Ok(content) = resolver.read_string(&cand) {
             let canonical = cand.to_ascii_lowercase();
             return Some((canonical, normalize_source(&content)));
+        }
+    }
+
+    // Fallback: scan `effects/<name>/shaders/<clean>` inside loose asset roots and loaded `.pkg` archives.
+    let effects_suffix = format!("/shaders/{clean}").to_ascii_lowercase();
+    for pkg in &resolver.pkgs {
+        for entry in pkg.list_files() {
+            let el = entry.to_ascii_lowercase();
+            if el.starts_with("effects/") && el.ends_with(&effects_suffix) {
+                if let Some(bytes) = pkg.get(entry) {
+                    let content = String::from_utf8_lossy(bytes);
+                    return Some((el, normalize_source(&content)));
+                }
+            }
+        }
+    }
+    let mut scan_roots = vec![resolver.root_dir.join("effects"), resolver.assets_dir.join("effects")];
+    if let Some(ref pdir) = resolver.preset_dir {
+        scan_roots.insert(0, pdir.join("effects"));
+    }
+    for effects_root in scan_roots {
+        if let Ok(entries) = std::fs::read_dir(&effects_root) {
+            let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for dir in dirs {
+                let cand = dir.join("shaders").join(&clean);
+                if cand.is_file() {
+                    if let Ok(content) = std::fs::read_to_string(&cand) {
+                        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let canonical = format!("effects/{name}/shaders/{clean}").to_ascii_lowercase();
+                        return Some((canonical, normalize_source(&content)));
+                    }
+                }
+            }
         }
     }
     None
@@ -111,7 +147,6 @@ fn parse_include_directive(line: &str) -> Option<&str> {
 #[derive(Debug, Clone)]
 pub struct PreprocessedStage {
     pub source: String,
-    pub defines_used: AHashMap<String, String>,
     pub had_lighting_v1: bool,
 }
 
@@ -192,40 +227,98 @@ pub fn extract_pair_metadata(
     parse_metadata(&[&v_exp, &f_exp])
 }
 
+/// What WE generates for `#require LightingV1`, reduced to point lights without shadows. Unused
+/// slots have radius 0.
+const LIGHTING_V1: &str = "
+uniform vec4 g_LPoint_Origin[4];
+uniform vec4 g_LPoint_Color[4];
+vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, vec3 specularTint, vec3 ambient, float roughness, float metallic)
+{
+    vec3 light = vec3(0.0);
+    for (int i = 0; i < 4; i++) {
+        if (g_LPoint_Color[i].w > 0.0) {
+            light += ComputePBRLightShadow(normal, g_LPoint_Origin[i].xyz - worldPos, viewVector, color,
+                g_LPoint_Color[i].rgb, g_LPoint_Color[i].w, g_LPoint_Origin[i].w, specularTint, ambient,
+                roughness, metallic, 1.0);
+        }
+    }
+    return light;
+}
+";
+
+/// HLSL spellings and WE helper macros, resolved before the typed pass sees the code.
+const BASE_MACROS: &[&str] = &[
+    "CAST2 vec2",
+    "CAST3 vec3",
+    "CAST4 vec4",
+    "CAST4U uvec4",
+    "CAST3X3 mat3",
+    "CASTF float",
+    "CASTU uint",
+    "CASTI int",
+    "half float",
+    "double float",
+    "float2 vec2",
+    "float3 vec3",
+    "float4 vec4",
+    "half2 vec2",
+    "half3 vec3",
+    "half4 vec4",
+    "int2 ivec2",
+    "int3 ivec3",
+    "int4 ivec4",
+    "uint2 uvec2",
+    "uint3 uvec3",
+    "uint4 uvec4",
+    "bool2 bvec2",
+    "bool3 bvec3",
+    "bool4 bvec4",
+    "float2x2 mat2",
+    "float3x3 mat3",
+    "float4x4 mat4",
+    "sampler2DComparison sampler2DShadow",
+    "sampler2DBackBuffer sampler2D",
+    "DECLARE_SAMPLER2D_PARAMETER(s) sampler2D s",
+    "DECLARE_SAMPLER2D_COMPARE_PARAMETER(s) sampler2DShadow s",
+    "MAKE_SAMPLER2D_ARGUMENT(s) s",
+    "MAKE_SAMPLER2D_COMPARE_ARGUMENT(s) s",
+    "PASS_SAMPLER2D_PARAMETER(s) s",
+];
+
 /// Preprocess a single shader stage:
-/// - Normalizes BOM and line endings
-/// - Joins backslash line continuations on directive lines
+/// - Normalizes BOM and line endings, joins continued lines, strips comments
 /// - Resolves `#include` recursively in active branches with cycle/duplicate guard
-/// - Evaluates `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif` (fixing trailing `;` and unmatched blocks)
-/// - Handles `#require`, `#version`, `#extension`
-/// - Prevents duplicate `#define` redefinition errors
+/// - Evaluates conditionals (fixing trailing `;` and unmatched blocks)
+/// - Expands every macro, so the result has no directives besides `#extension`
+///
+/// `declared_combos` are the combos the shader mentions, code using one without a value reads 0.
 pub fn preprocess_stage(
     raw_src: &str,
     resolver: Option<&AssetResolver>,
     initial_macros: &AHashMap<String, String>,
-    preamble_defined_names: &AHashSet<String>,
+    declared_combos: &AHashSet<String>,
 ) -> PreprocessedStage {
+    let mut macros = MacroTable::default();
+    macros.zero = declared_combos.clone();
+    for def in BASE_MACROS {
+        macros.define(def);
+    }
+    for (name, value) in initial_macros {
+        macros.define(&format!("{name} {value}"));
+    }
     let mut pp = Preprocessor {
         resolver,
-        macros: initial_macros.clone(),
-        func_macros: AHashSet::new(),
-        emitted_defines: preamble_defined_names.clone(),
+        macros,
         included_once: AHashSet::new(),
+        pending: String::new(),
         out: String::with_capacity(raw_src.len() * 2),
         had_lighting_v1: false,
     };
-
-    // Mark preamble macros as defined for #ifdef checks too
-    for name in preamble_defined_names {
-        pp.func_macros.insert(name.clone());
-    }
-
-    let norm = normalize_source(raw_src);
-    pp.process_source(&norm, None, 0);
+    pp.process_source(&normalize_source(raw_src), None, 0);
+    pp.flush();
 
     PreprocessedStage {
         source: pp.out,
-        defines_used: pp.macros,
         had_lighting_v1: pp.had_lighting_v1,
     }
 }
@@ -240,17 +333,22 @@ struct CondFrame {
 
 struct Preprocessor<'a> {
     resolver: Option<&'a AssetResolver>,
-    macros: AHashMap<String, String>,
-    func_macros: AHashSet<String>,
-    emitted_defines: AHashSet<String>,
+    macros: MacroTable,
     included_once: AHashSet<String>,
+    /// Active code seen since the macro table last changed.
+    pending: String,
     out: String,
     had_lighting_v1: bool,
 }
 
 impl<'a> Preprocessor<'a> {
-    fn is_defined(&self, name: &str) -> bool {
-        self.macros.contains_key(name) || self.func_macros.contains(name)
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            let expanded = self.macros.expand(&self.pending);
+            self.out.push_str(&expanded);
+            self.out.push('\n');
+            self.pending.clear();
+        }
     }
 
     fn process_source(&mut self, src: &str, current_dir: Option<&str>, depth: usize) {
@@ -258,28 +356,15 @@ impl<'a> Preprocessor<'a> {
             return;
         }
 
-        // Join backslash-continued lines cleanly while preserving line structure.
-        let logical_lines = join_continued_lines(src);
+        let code = strip_comments_and_precision(&join_continued_lines(src).join("\n"));
         let mut cond_stack: Vec<CondFrame> = Vec::new();
-        let mut in_block_comment = false;
 
-        for line in logical_lines {
+        for line in code.lines() {
             let active = cond_stack.last().map(|f| f.currently_active).unwrap_or(true);
-
-            // If we're inside a multi-line block comment, don't parse preprocessor directives.
-            if in_block_comment {
-                if active {
-                    self.out.push_str(&line);
-                    self.out.push('\n');
-                }
-                in_block_comment = update_block_comment_state(&line, true);
-                continue;
-            }
 
             let trimmed = line.trim_start();
             if let Some(after_hash) = trimmed.strip_prefix('#') {
-                let directive_line = strip_line_comments_preserving_code(after_hash);
-                let directive_trimmed = directive_line.trim_start();
+                let directive_trimmed = after_hash.trim_start();
                 let (kw, rest) = split_directive_keyword(directive_trimmed);
 
                 match kw {
@@ -299,7 +384,7 @@ impl<'a> Preprocessor<'a> {
                     }
                     "ifdef" => {
                         let name = rest.split_whitespace().next().unwrap_or("");
-                        let cond_val = if active { self.is_defined(name) } else { false };
+                        let cond_val = active && self.macros.is_defined(name);
                         cond_stack.push(CondFrame {
                             parent_active: active,
                             branch_taken: cond_val,
@@ -310,7 +395,7 @@ impl<'a> Preprocessor<'a> {
                     }
                     "ifndef" => {
                         let name = rest.split_whitespace().next().unwrap_or("");
-                        let cond_val = if active { !self.is_defined(name) } else { false };
+                        let cond_val = active && !self.macros.is_defined(name);
                         cond_stack.push(CondFrame {
                             parent_active: active,
                             branch_taken: cond_val,
@@ -360,23 +445,14 @@ impl<'a> Preprocessor<'a> {
                     }
                     "include" => {
                         if active {
-                            if let Some(inc_path) = parse_include_directive(&line) {
+                            if let Some(inc_path) = parse_include_directive(line) {
                                 if let Some((canonical, content)) =
                                     resolve_include(inc_path, current_dir, self.resolver)
                                 {
                                     if self.included_once.insert(canonical.clone()) {
                                         let next_dir = canonical.rsplit_once('/').map(|(d, _)| d);
-                                        self.out.push_str(&format!(
-                                            "// --- begin include {inc_path} ---\n"
-                                        ));
                                         self.process_source(&content, next_dir, depth + 1);
-                                        self.out.push_str(&format!(
-                                            "// --- end include {inc_path} ---\n"
-                                        ));
                                     }
-                                } else {
-                                    self.out
-                                        .push_str(&format!("// missing include: {inc_path}\n"));
                                 }
                             }
                         }
@@ -385,11 +461,10 @@ impl<'a> Preprocessor<'a> {
                     "require" => {
                         if active {
                             let req = rest.trim();
-                            self.out.push_str(&format!("// #require {req}\n"));
                             if req.eq_ignore_ascii_case("LightingV1") && !self.had_lighting_v1 {
                                 self.had_lighting_v1 = true;
-                                self.out.push_str(
-                                    "vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 N, vec3 V, vec3 specularTint, vec3 F0, float roughness, float metallic) { return vec3(0.0); }\n",
+                                self.pending.push_str(
+                                    LIGHTING_V1,
                                 );
                             }
                         }
@@ -397,117 +472,52 @@ impl<'a> Preprocessor<'a> {
                     }
                     "define" => {
                         if active {
-                            self.handle_define(rest, &line);
+                            self.flush();
+                            self.macros.define(rest);
                         }
                         continue;
                     }
                     "undef" => {
-                        if active {
-                            if let Some(name) = rest.split_whitespace().next() {
-                                self.macros.remove(name);
-                                self.func_macros.remove(name);
-                                self.emitted_defines.remove(name);
-                                self.out.push_str(&format!("#undef {name}\n"));
-                            }
-                        }
-                        continue;
-                    }
-                    "version" | "pragma" => {
-                        // Strip embedded #version / #pragma directives; we emit #version 450 core.
-                        if active {
-                            self.out.push_str(&format!("// stripped: {}\n", trimmed));
+                        if active && let Some(name) = rest.split_whitespace().next() {
+                            self.flush();
+                            self.macros.undef(name);
                         }
                         continue;
                     }
                     "extension" => {
                         // Drop WebGL/GLES-only extensions that fail in Desktop OpenGL Core.
-                        if active {
-                            if rest.contains("GL_OES_")
-                                || rest.contains("GL_EXT_shader_texture_lod")
-                                || rest.contains("GL_WEBGL_")
-                            {
-                                self.out.push_str(&format!("// stripped ext: {}\n", trimmed));
-                            } else {
-                                self.out.push_str(&line);
-                                self.out.push('\n');
-                            }
+                        if active
+                            && !rest.contains("GL_OES_")
+                            && !rest.contains("GL_EXT_shader_texture_lod")
+                            && !rest.contains("GL_WEBGL_")
+                        {
+                            self.flush();
+                            self.out.push_str(line);
+                            self.out.push('\n');
                         }
                         continue;
                     }
-                    "error" | "line" => {
-                        if active {
-                            self.out.push_str(&format!("// stripped: {}\n", trimmed));
-                        }
-                        continue;
-                    }
-                    _ => {
-                        // Unknown directive (e.g. `#` alone): comment out safely
-                        if active {
-                            self.out.push_str(&format!("// {}\n", trimmed));
-                        }
-                        continue;
-                    }
+                    // `#version`, `#pragma`, `#error`, `#line` and typos carry nothing for us.
+                    _ => continue,
                 }
             }
 
-            // Regular non-directive line
-            in_block_comment = update_block_comment_state(&line, false);
             if active {
-                self.out.push_str(&line);
-                self.out.push('\n');
+                self.pending.push_str(line);
+                self.pending.push('\n');
             }
         }
         // Any unclosed #if frames on cond_stack at EOF are automatically closed here!
     }
 
-    fn handle_define(&mut self, rest: &str, original_line: &str) {
-        let rest = rest.trim_start();
-        let name_end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        if name_end == 0 {
-            return;
-        }
-        let name = &rest[..name_end];
-        let after_name = &rest[name_end..];
-
-        // Check if function-like macro: `#define FOO(x) ...` (no space before `(`)
-        if after_name.starts_with('(') {
-            self.func_macros.insert(name.to_string());
-        } else {
-            let val = after_name.trim().to_string();
-            self.macros.insert(name.to_string(), val);
-        }
-
-        // Prevent GLSL macro redefinition errors if already defined in preamble or earlier.
-        if self.emitted_defines.contains(name) {
-            self.out.push_str(&format!("#undef {name}\n"));
-        } else {
-            self.emitted_defines.insert(name.to_string());
-        }
-        self.out.push_str(original_line);
-        self.out.push('\n');
-    }
-
     fn eval_if_expr(&self, raw_expr: &str) -> bool {
-        // Strip trailing semicolons (WE quirk: `#elif AUDIOSAMPLES == 32;`) and comments
-        let mut expr = strip_line_comments_preserving_code(raw_expr)
-            .trim()
-            .trim_end_matches(';')
-            .trim()
-            .to_string();
-
+        // Strip trailing semicolons (WE quirk: `#elif AUDIOSAMPLES == 32;`)
+        let expr = raw_expr.trim().trim_end_matches(';').trim();
         if expr.is_empty() {
             return false;
         }
-
-        // First expand `defined(X)` and `defined X`
-        expr = self.expand_defined_ops(&expr);
-        // Recursively expand object-like macros (with cycle guard)
-        let expanded = self.expand_macros_in_expr(&expr, 0);
-
-        let mut parser = ExprParser::new(&expanded);
-        parser.parse_expr() != 0
+        let expanded = self.macros.expand_condition(&self.expand_defined_ops(expr));
+        ExprParser::new(&expanded).parse_expr() != 0
     }
 
     fn expand_defined_ops(&self, expr: &str) -> String {
@@ -547,7 +557,7 @@ impl<'a> Preprocessor<'a> {
                         }
                     }
                     if !mname.is_empty() {
-                        out.push(if self.is_defined(mname) { '1' } else { '0' });
+                        out.push(if self.macros.is_defined(mname) { '1' } else { '0' });
                         i = j;
                         continue;
                     }
@@ -559,47 +569,6 @@ impl<'a> Preprocessor<'a> {
             }
         }
         out
-    }
-
-    fn expand_macros_in_expr(&self, expr: &str, depth: usize) -> String {
-        if depth > 16 {
-            return expr.to_string();
-        }
-        let bytes = expr.as_bytes();
-        let mut out = String::with_capacity(expr.len());
-        let mut changed = false;
-        let mut i = 0;
-        while i < bytes.len() {
-            if is_ident_start(bytes[i]) {
-                let start = i;
-                while i < bytes.len() && is_ident_cont(bytes[i]) {
-                    i += 1;
-                }
-                let ident = &expr[start..i];
-                if let Some(val) = self.macros.get(ident) {
-                    if val.is_empty() {
-                        out.push('1');
-                    } else {
-                        out.push('(');
-                        out.push_str(val);
-                        out.push(')');
-                    }
-                    if val != ident {
-                        changed = true;
-                    }
-                } else {
-                    out.push_str(ident);
-                }
-            } else {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-        }
-        if changed {
-            self.expand_macros_in_expr(&out, depth + 1)
-        } else {
-            out
-        }
     }
 }
 
@@ -645,58 +614,6 @@ fn join_continued_lines(src: &str) -> Vec<String> {
         result.push(buf);
     }
     result
-}
-
-/// Strip `// ...` and single-line `/* ... */` comments from a directive line.
-fn strip_line_comments_preserving_code(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                i += 2;
-            }
-            out.push(' ');
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
-}
-
-/// Track whether a line leaves us inside a multi-line `/* ... */` block comment.
-fn update_block_comment_state(line: &str, mut in_comment: bool) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if in_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                in_comment = false;
-                i += 2;
-                continue;
-            }
-        } else {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                in_comment = true;
-                i += 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    in_comment
 }
 
 /// Recursive-descent C/GLSL preprocessor integer expression evaluator.

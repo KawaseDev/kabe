@@ -10,6 +10,7 @@
 #include <libavformat/avio.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/cpu.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
@@ -41,6 +42,7 @@ typedef struct WpeVideoInfo {
     int32_t hw_accel;
     int32_t hw_backend;
     char codec_name[64];
+    double duration;
 } WpeVideoInfo;
 
 typedef struct WpeFrameMeta {
@@ -109,6 +111,12 @@ typedef struct WpeVideoCtx {
     uint32_t width;
     uint32_t height;
     char codec_name[64];
+
+    /* First frame is decoded on open, only then it is known if the hardware takes the stream */
+    int primed;
+    WpeFrameMeta primed_meta;
+    AVFrame *yuv_frame;
+    struct SwsContext *yuv_sws_ctx;
 
     /* VA-API hardware VPP (NV12/YUV -> BGRX/XRGB8888) for zero-copy Wayland RGB DMABUF */
     VADisplay vpp_dpy;
@@ -349,6 +357,11 @@ static int try_open_hw_backend(WpeVideoCtx *ctx,
     ctx->codec_ctx->opaque = ctx;
     ctx->codec_ctx->get_format = wpe_get_hw_format;
     ctx->codec_ctx->extra_hw_frames = 4;
+    // Plain Baseline is refused by the profile check because it allows FMO/ASO, which no encoder
+    // uses and the H.264 parser rejects by itself. Everything else in it is Constrained Baseline.
+    if (decoder->id == AV_CODEC_ID_H264 && stream->codecpar->profile == AV_PROFILE_H264_BASELINE) {
+        ctx->codec_ctx->hwaccel_flags |= AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
+    }
 
     if (avcodec_open2(ctx->codec_ctx, decoder, NULL) < 0) {
         avcodec_free_context(&ctx->codec_ctx);
@@ -418,7 +431,8 @@ static int open_codec_internal(WpeVideoCtx *ctx,
         return -1;
     }
 
-    ctx->codec_ctx->thread_count = 0;
+    int cpus = av_cpu_count();
+    ctx->codec_ctx->thread_count = cpus < 8 ? cpus : 8;
     ret = avcodec_open2(ctx->codec_ctx, decoder, NULL);
     if (ret < 0) {
         write_av_err(err_buf, err_buf_len, "avcodec_open2 failed", ret);
@@ -427,6 +441,9 @@ static int open_codec_internal(WpeVideoCtx *ctx,
 
     return 0;
 }
+
+static int seek_to_start(WpeVideoCtx *ctx);
+static int decode_frame(WpeVideoCtx *ctx, WpeFrameMeta *out_meta, char *err_buf, size_t err_buf_len);
 
 static int finalize_open(WpeVideoCtx *ctx, int try_vaapi, char *err_buf, size_t err_buf_len) {
     int ret = avformat_find_stream_info(ctx->fmt_ctx, NULL);
@@ -477,6 +494,20 @@ static int finalize_open(WpeVideoCtx *ctx, int try_vaapi, char *err_buf, size_t 
 
     const char *cname = decoder->name ? decoder->name : "unknown";
     snprintf(ctx->codec_name, sizeof(ctx->codec_name), "%s", cname);
+
+    char prime_err[256];
+    ctx->primed = decode_frame(ctx, &ctx->primed_meta, prime_err, sizeof(prime_err)) == 0;
+    if (ctx->hw_device_ctx && !ctx->hw_active) {
+        // The hardware refused the stream. The context it was opened with decodes on one thread,
+        // start over with a real software decoder.
+        avcodec_free_context(&ctx->codec_ctx);
+        av_buffer_unref(&ctx->hw_device_ctx);
+        if (open_codec_internal(ctx, decoder, stream, 0, err_buf, err_buf_len) < 0) {
+            return -1;
+        }
+        seek_to_start(ctx);
+        ctx->primed = decode_frame(ctx, &ctx->primed_meta, prime_err, sizeof(prime_err)) == 0;
+    }
 
     return 0;
 }
@@ -720,6 +751,13 @@ void wpe_vid_close(WpeVideoCtx *ctx) {
         sws_freeContext(ctx->sws_ctx);
         ctx->sws_ctx = NULL;
     }
+    if (ctx->yuv_sws_ctx) {
+        sws_freeContext(ctx->yuv_sws_ctx);
+        ctx->yuv_sws_ctx = NULL;
+    }
+    if (ctx->yuv_frame) {
+        av_frame_free(&ctx->yuv_frame);
+    }
     if (ctx->sw_frame) {
         av_frame_free(&ctx->sw_frame);
     }
@@ -777,6 +815,25 @@ WpeVideoCtx *wpe_vid_open_file(const char *path,
     }
 
     return ctx;
+}
+
+/* Length from the container header alone, 0 when the header does not have it. */
+double wpe_vid_header_duration(const char *path) {
+    pthread_once(&g_ffmpeg_log_once, init_ffmpeg_logging);
+    AVFormatContext *fmt = NULL;
+    if (avformat_open_input(&fmt, path, NULL, NULL) < 0) {
+        return 0.0;
+    }
+    double duration = 0.0;
+    for (unsigned i = 0; i < fmt->nb_streams; i++) {
+        AVStream *stream = fmt->streams[i];
+        double length = stream->duration > 0 ? (double)stream->duration * av_q2d(stream->time_base) : 0.0;
+        if (length > duration) {
+            duration = length;
+        }
+    }
+    avformat_close_input(&fmt);
+    return duration;
 }
 
 WpeVideoCtx *wpe_vid_open_memory(const uint8_t *data,
@@ -858,11 +915,15 @@ int32_t wpe_vid_get_info(const WpeVideoCtx *ctx, WpeVideoInfo *out_info) {
     out_info->hw_accel = ctx->hw_active ? 1 : 0;
     out_info->hw_backend = ctx->hw_active ? ctx->hw_backend : WPE_HW_NONE;
     snprintf(out_info->codec_name, sizeof(out_info->codec_name), "%s", ctx->codec_name);
+    int64_t duration = ctx->fmt_ctx->duration;
+    out_info->duration = duration > 0 ? (double)duration / AV_TIME_BASE : 0.0;
     return 0;
 }
 
-static int seek_to_start(WpeVideoCtx *ctx) {
-    int ret = av_seek_frame(ctx->fmt_ctx, ctx->video_stream_idx, 0, AVSEEK_FLAG_BACKWARD);
+static int seek_to(WpeVideoCtx *ctx, double seconds) {
+    AVRational tb = ctx->fmt_ctx->streams[ctx->video_stream_idx]->time_base;
+    int64_t ts = seconds > 0.0 ? (int64_t)(seconds / av_q2d(tb)) : 0;
+    int ret = av_seek_frame(ctx->fmt_ctx, ctx->video_stream_idx, ts, AVSEEK_FLAG_BACKWARD);
     if (ret < 0) {
         ret = avformat_seek_file(ctx->fmt_ctx, -1, INT64_MIN, 0, INT64_MAX, 0);
     }
@@ -874,6 +935,15 @@ static int seek_to_start(WpeVideoCtx *ctx) {
     return 0;
 }
 
+static int seek_to_start(WpeVideoCtx *ctx) {
+    return seek_to(ctx, 0.0);
+}
+
+// Continue at the keyframe at or before `seconds`.
+int32_t wpe_vid_seek(WpeVideoCtx *ctx, double seconds) {
+    return seek_to(ctx, seconds) < 0 ? -1 : 0;
+}
+
 int32_t wpe_vid_decode_next(WpeVideoCtx *ctx,
                             WpeFrameMeta *out_meta,
                             char *err_buf,
@@ -882,7 +952,17 @@ int32_t wpe_vid_decode_next(WpeVideoCtx *ctx,
         write_err(err_buf, err_buf_len, "invalid argument");
         return -1;
     }
+    if (ctx->primed) {
+        ctx->primed = 0;
+        *out_meta = ctx->primed_meta;
+        // the output size cap is usually set after opening
+        compute_scaled_size(ctx, ctx->width, ctx->height, &out_meta->out_width, &out_meta->out_height);
+        return 0;
+    }
+    return decode_frame(ctx, out_meta, err_buf, err_buf_len);
+}
 
+static int decode_frame(WpeVideoCtx *ctx, WpeFrameMeta *out_meta, char *err_buf, size_t err_buf_len) {
     int loop_restarts = 0;
 
     for (;;) {
@@ -1345,5 +1425,96 @@ int32_t wpe_vid_get_rgba(WpeVideoCtx *ctx,
         return -1;
     }
 
+    return 0;
+}
+
+/* Planes of the current frame without any conversion where possible, valid until the next call. */
+typedef struct WpeYuvDesc {
+    uint32_t width;
+    uint32_t height;
+    const uint8_t *data[3];
+    int32_t stride[3];
+    int32_t num_planes; /* 2 = NV12, 3 = I420 */
+    int32_t full_range;
+    int32_t matrix; /* 601, 709 or 2020 */
+} WpeYuvDesc;
+
+int32_t wpe_vid_get_yuv(WpeVideoCtx *ctx, WpeYuvDesc *out, char *err_buf, size_t err_buf_len) {
+    if (!ctx || !out || !ctx->has_frame) {
+        write_err(err_buf, err_buf_len, "no decoded frame available");
+        return -1;
+    }
+
+    AVFrame *src = ctx->frame;
+    if (src->hw_frames_ctx) {
+        av_frame_unref(ctx->sw_frame);
+        int ret = av_hwframe_transfer_data(ctx->sw_frame, src, 0);
+        if (ret < 0) {
+            write_av_err(err_buf, err_buf_len, "av_hwframe_transfer_data failed", ret);
+            return -1;
+        }
+        src = ctx->sw_frame;
+    }
+
+    int full_range = ctx->frame->color_range == AVCOL_RANGE_JPEG;
+    if (src->format != AV_PIX_FMT_YUV420P && src->format != AV_PIX_FMT_YUVJ420P && src->format != AV_PIX_FMT_NV12) {
+        int jpeg_full = 0;
+        enum AVPixelFormat src_fmt = normalize_sws_format((enum AVPixelFormat)src->format, &jpeg_full);
+        full_range |= jpeg_full;
+        if (!ctx->yuv_frame || ctx->yuv_frame->width != src->width || ctx->yuv_frame->height != src->height) {
+            av_frame_free(&ctx->yuv_frame);
+            ctx->yuv_frame = av_frame_alloc();
+            if (!ctx->yuv_frame) {
+                write_err(err_buf, err_buf_len, "out of memory");
+                return -1;
+            }
+            ctx->yuv_frame->format = AV_PIX_FMT_YUV420P;
+            ctx->yuv_frame->width = src->width;
+            ctx->yuv_frame->height = src->height;
+            if (av_frame_get_buffer(ctx->yuv_frame, 0) < 0) {
+                av_frame_free(&ctx->yuv_frame);
+                write_err(err_buf, err_buf_len, "out of memory");
+                return -1;
+            }
+        }
+        ctx->yuv_sws_ctx = sws_getCachedContext(ctx->yuv_sws_ctx, src->width, src->height, src_fmt,
+                                                src->width, src->height, AV_PIX_FMT_YUV420P,
+                                                SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        if (!ctx->yuv_sws_ctx) {
+            write_err(err_buf, err_buf_len, "pixel format cannot be converted to YUV420P");
+            return -1;
+        }
+        // keep the range and matrix of the source, the shader converts both
+        const int *table = sws_getCoefficients(SWS_CS_DEFAULT);
+        sws_setColorspaceDetails(ctx->yuv_sws_ctx, table, full_range, table, full_range, 0, 1 << 16, 1 << 16);
+        sws_scale(ctx->yuv_sws_ctx, (const uint8_t *const *)src->data, src->linesize, 0, src->height,
+                  ctx->yuv_frame->data, ctx->yuv_frame->linesize);
+        src = ctx->yuv_frame;
+    }
+
+    out->width = (uint32_t)src->width;
+    out->height = (uint32_t)src->height;
+    out->num_planes = src->format == AV_PIX_FMT_NV12 ? 2 : 3;
+    for (int i = 0; i < 3; i++) {
+        out->data[i] = i < out->num_planes ? src->data[i] : NULL;
+        out->stride[i] = i < out->num_planes ? src->linesize[i] : 0;
+    }
+    out->full_range = full_range || src->format == AV_PIX_FMT_YUVJ420P;
+    switch (ctx->frame->colorspace) {
+        case AVCOL_SPC_BT709:
+            out->matrix = 709;
+            break;
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+            out->matrix = 601;
+            break;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:
+            out->matrix = 2020;
+            break;
+        default:
+            out->matrix = src->height >= 720 ? 709 : 601;
+            break;
+    }
     return 0;
 }

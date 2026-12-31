@@ -1,8 +1,11 @@
 use std::f32::consts::TAU;
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use tracing::{debug, warn};
 
@@ -28,17 +31,6 @@ impl Default for AudioSpectrum {
             left_64: [0.0; 64],
             right_64: [0.0; 64],
         }
-    }
-}
-
-impl AudioSpectrum {
-    /// Average audio intensity across low-mid bands (for particle audio reactivity).
-    pub fn average_level(&self) -> f32 {
-        let mut sum = 0.0f32;
-        for i in 0..16 {
-            sum += 0.5 * (self.left_16[i] + self.right_16[i]);
-        }
-        (sum / 16.0).clamp(0.0, 1.0)
     }
 }
 
@@ -84,6 +76,7 @@ type PaSimpleFreeFn = unsafe extern "C" fn(s: *mut c_void);
 pub struct AudioCapture {
     shared: Arc<RwLock<AudioSpectrum>>,
     running: Arc<AtomicBool>,
+    paused: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
     active: bool,
 }
@@ -94,11 +87,13 @@ impl AudioCapture {
     pub fn new(enabled: bool) -> Self {
         let shared = Arc::new(RwLock::new(AudioSpectrum::default()));
         let running = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new((Mutex::new(false), Condvar::new()));
 
         if !enabled {
             return Self {
                 shared,
                 running,
+                paused,
                 thread: None,
                 active: false,
             };
@@ -111,6 +106,7 @@ impl AudioCapture {
             return Self {
                 shared,
                 running,
+                paused,
                 thread: None,
                 active: false,
             };
@@ -119,11 +115,19 @@ impl AudioCapture {
         running.store(true, Ordering::Release);
         let shared_bg = shared.clone();
         let running_bg = running.clone();
+        let paused_bg = paused.clone();
 
         let handle = thread::Builder::new()
             .name("wpe-audio".into())
             .spawn(move || {
-                audio_worker(shared_bg, running_bg);
+                while running_bg.load(Ordering::Acquire) {
+                    if !audio_worker(&shared_bg, &running_bg, &paused_bg) {
+                        break;
+                    }
+                    if let Ok(guard) = paused_bg.0.lock() {
+                        drop(paused_bg.1.wait_while(guard, |paused| *paused));
+                    }
+                }
             })
             .ok();
 
@@ -135,6 +139,7 @@ impl AudioCapture {
         Self {
             shared,
             running,
+            paused,
             thread: handle,
             active,
         }
@@ -149,36 +154,47 @@ impl AudioCapture {
         if !self.active {
             return AudioSpectrum::default();
         }
-        self.shared
-            .try_read()
-            .map(|g| *g)
-            .unwrap_or_default()
+        self.shared.read().map(|g| *g).unwrap_or_default()
+    }
+
+    /// Closes the recording stream while paused, so the sound server has nothing to feed.
+    pub fn set_paused(&self, paused: bool) {
+        if let Ok(mut guard) = self.paused.0.lock() {
+            *guard = paused;
+        }
+        self.paused.1.notify_all();
     }
 }
 
 impl Drop for AudioCapture {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        self.set_paused(false);
         // Do not block indefinitely if pa_simple_read is waiting on silent audio sink;
         // detach cleanly if thread doesn't exit immediately.
         let _ = self.thread.take();
     }
 }
 
-fn audio_worker(shared: Arc<RwLock<AudioSpectrum>>, running: Arc<AtomicBool>) {
+/// Records until stopped, paused or failed. Returns true when it should start again after a pause.
+fn audio_worker(
+    shared: &RwLock<AudioSpectrum>,
+    running: &AtomicBool,
+    paused: &(Mutex<bool>, Condvar),
+) -> bool {
     let Ok(lib) = (unsafe { libloading::Library::new("libpulse-simple.so.0") }) else {
-        return;
+        return false;
     };
 
     let (pa_new, pa_read, pa_free) = unsafe {
         let Ok(n) = lib.get::<PaSimpleNewFn>(b"pa_simple_new\0") else {
-            return;
+            return false;
         };
         let Ok(r) = lib.get::<PaSimpleReadFn>(b"pa_simple_read\0") else {
-            return;
+            return false;
         };
         let Ok(f) = lib.get::<PaSimpleFreeFn>(b"pa_simple_free\0") else {
-            return;
+            return false;
         };
         (*n, *r, *f)
     };
@@ -220,7 +236,7 @@ fn audio_worker(shared: Arc<RwLock<AudioSpectrum>>, running: Arc<AtomicBool>) {
 
     if handle.is_null() {
         warn!(pa_err = err, "PulseAudio @DEFAULT_MONITOR@ unavailable; audio spectrum disabled");
-        return;
+        return false;
     }
 
     debug!("PulseAudio desktop monitor audio spectrum capture started");
@@ -238,7 +254,9 @@ fn audio_worker(shared: Arc<RwLock<AudioSpectrum>>, running: Arc<AtomicBool>) {
     let mut im_r = [0.0f32; FFT_N];
     let mut smoothed = AudioSpectrum::default();
 
-    while running.load(Ordering::Acquire) {
+    let is_paused = || paused.0.lock().is_ok_and(|p| *p);
+    let mut failed = false;
+    while running.load(Ordering::Acquire) && !is_paused() {
         let rc = unsafe {
             pa_read(
                 handle,
@@ -248,6 +266,7 @@ fn audio_worker(shared: Arc<RwLock<AudioSpectrum>>, running: Arc<AtomicBool>) {
             )
         };
         if rc < 0 {
+            failed = true;
             break;
         }
 
@@ -302,6 +321,7 @@ fn audio_worker(shared: Arc<RwLock<AudioSpectrum>>, running: Arc<AtomicBool>) {
     unsafe {
         pa_free(handle);
     }
+    !failed
 }
 
 /// In-place iterative radix-2 Cooley-Tukey FFT (`n` must be a power of 2).
@@ -351,5 +371,198 @@ fn fft_radix2_inplace(re: &mut [f32], im: &mut [f32]) {
             start += len;
         }
         len <<= 1;
+    }
+}
+
+/// Lightweight background monitor detecting whether another desktop app is actively playing
+/// audio (for `--noautomute` / auto-mute-when-other-audio-plays).
+///
+/// Asks `pactl list sink-inputs` whenever `pactl subscribe` reports a stream change (works on both
+/// PulseAudio and PipeWire), skips this process's own PID / `kabe` streams, and checks `Corked: no`.
+/// Fails gracefully to `false` if `pactl` is unavailable.
+pub struct OtherAudioMonitor {
+    playing: Arc<AtomicBool>,
+    subscription: Option<Child>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OtherAudioMonitor {
+    /// Starts watching ONLY when `enabled` is true (zero threads when disabled).
+    /// `on_change` runs on the watcher thread whenever the answer flips.
+    #[must_use]
+    pub fn new(enabled: bool, on_change: impl Fn() + Send + 'static) -> Self {
+        let playing = Arc::new(AtomicBool::new(false));
+        let mut monitor = Self { playing: playing.clone(), subscription: None, thread: None };
+        if !enabled {
+            return monitor;
+        }
+
+        let mut command = Command::new("pactl");
+        command.arg("subscribe").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                debug!(error = %err, "pactl unavailable; OtherAudioMonitor disabled");
+                return monitor;
+            }
+        };
+        let Some(events) = child.stdout.take() else {
+            return monitor;
+        };
+
+        monitor.subscription = Some(child);
+        monitor.thread = thread::Builder::new()
+            .name("wpe-other-audio".into())
+            .spawn(move || {
+                let own_pid = std::process::id();
+                let refresh = || {
+                    let now = query_other_audio_playing(own_pid);
+                    if playing.swap(now, Ordering::AcqRel) != now {
+                        on_change();
+                    }
+                };
+                refresh();
+                let mut events = BufReader::with_capacity(16 * 1024, events);
+                loop {
+                    let relevant = match events.fill_buf() {
+                        Ok([]) | Err(_) => break,
+                        Ok(chunk) => contains(chunk, b"sink-input"),
+                    };
+                    let len = events.buffer().len();
+                    events.consume(len);
+                    if relevant {
+                        // a volume slider sends bursts, let them pile up in the pipe
+                        thread::sleep(Duration::from_millis(200));
+                        refresh();
+                    }
+                }
+            })
+            .ok();
+        monitor
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// Returns `true` if another (non-`kabe`) application currently has an uncorked, unmuted sink input.
+    #[must_use]
+    pub fn is_other_app_playing(&self) -> bool {
+        self.playing.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for OtherAudioMonitor {
+    fn drop(&mut self) {
+        // the end of its output also ends the thread
+        if let Some(mut child) = self.subscription.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn query_other_audio_playing(own_pid: u32) -> bool {
+    let Ok(output) = Command::new("pactl").args(["list", "sink-inputs"]).output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_pactl_sink_inputs(&stdout, own_pid)
+}
+
+fn parse_pactl_sink_inputs(output: &str, own_pid: u32) -> bool {
+    let own_pid_str = own_pid.to_string();
+    let mut in_block = false;
+    let mut uncorked = false;
+    let mut muted = false;
+    let mut is_self = false;
+
+    let flush = |in_blk: bool, unc: bool, mutd: bool, me: bool| -> bool {
+        in_blk && unc && !mutd && !me
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("Sink Input #") {
+            if flush(in_block, uncorked, muted, is_self) {
+                return true;
+            }
+            in_block = true;
+            uncorked = false;
+            muted = false;
+            is_self = false;
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+
+        if let Some(val) = line.strip_prefix("Corked:") {
+            uncorked = val.trim().eq_ignore_ascii_case("no");
+        } else if let Some(val) = line.strip_prefix("Mute:") {
+            muted = val.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(val) = line.strip_prefix("application.process.id =") {
+            let pid = val.trim().trim_matches('"');
+            if pid == own_pid_str {
+                is_self = true;
+            }
+        } else if let Some(val) = line.strip_prefix("application.name =") {
+            let name = val.trim().trim_matches('"');
+            if name.eq_ignore_ascii_case("kabe") {
+                is_self = true;
+            }
+        }
+    }
+
+    flush(in_block, uncorked, muted, is_self)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pactl_parser_skips_self_and_corked_streams() {
+        let sample = r#"
+Sink Input #12
+	Corked: no
+	Mute: no
+	Properties:
+		application.name = "kabe"
+		application.process.id = "999"
+
+Sink Input #15
+	Corked: yes
+	Mute: no
+	Properties:
+		application.name = "Spotify"
+		application.process.id = "1234"
+
+Sink Input #19
+	Corked: no
+	Mute: yes
+	Properties:
+		application.name = "Firefox"
+		application.process.id = "5678"
+"#;
+        assert!(!parse_pactl_sink_inputs(sample, 999));
+
+        let with_other = format!(
+            "{sample}\nSink Input #22\n\tCorked: no\n\tMute: no\n\tProperties:\n\t\tapplication.name = \"mpv\"\n\t\tapplication.process.id = \"4242\"\n"
+        );
+        assert!(parse_pactl_sink_inputs(&with_other, 999));
+        // If mpv IS our own PID, ignore it.
+        assert!(!parse_pactl_sink_inputs(&with_other, 4242));
     }
 }

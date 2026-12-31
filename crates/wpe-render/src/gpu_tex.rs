@@ -1,14 +1,18 @@
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use glam::{Vec2, Vec4};
 use glow::HasContext;
 use tracing::{debug, warn};
-use wpe_formats::{SpriteFrame, TexFile, TexFlags, TexFormat, TexMipmap, TexPayload};
-use wpe_video::{AnimatedImage, DecodedFrame, DmaBufFrame, HwBackend, VideoDecoder, VideoInfo};
+use wpe_core::AssetBytes;
+use wpe_formats::{SpriteFrame, TexFile, TexFlags, TexFormat, TexLayout, TexMipmap, TexPayload};
+use wpe_video::{AnimatedImage, DecodedFrame, DmaBufFrame};
 
 use crate::egl_ctx::EglDmaBufImporter;
+use crate::media_art::MediaCover;
+use crate::video_worker::{VideoSource, VideoWorker};
 
 // OpenGL compressed texture format constants (guaranteed on GL 4.5+ / Mesa / RADV / RadeonSI)
 const GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: u32 = 0x83F1;
@@ -19,35 +23,28 @@ const GL_ETC1_RGB8_OES: u32 = 0x8D64;
 const GL_COMPRESSED_RGBA8_ETC2_EAC: u32 = 0x9278;
 const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
 
-/// Backing byte source for a lazily-opened video texture so hidden layers never
-/// allocate FFmpeg/VA-API hardware decoder slots until they actually become visible.
-pub enum VideoBackingSource {
-    Memory(Vec<u8>),
-    File(PathBuf),
-}
-
 /// Dynamic/animated backing source for a [`GpuTexture`].
 pub enum AnimatedTexSource {
     Static,
     /// Video texture not yet opened on VA-API/FFmpeg; opened lazily on first visible frame.
     LazyVideo {
-        source: Option<VideoBackingSource>,
+        source: VideoSource,
         prefer_vaapi: bool,
         dmabuf_importer: Option<EglDmaBufImporter>,
         max_video_size: Option<(u32, u32)>,
+        /// Decoder thread that is opening the video, set by [`GpuTexture::prepare`].
+        opening: Option<VideoWorker>,
         failed: bool,
     },
     Video {
-        decoder: VideoDecoder,
-        info: VideoInfo,
+        worker: VideoWorker,
         accum_sec: f64,
         frame_interval_sec: f64,
         inactive_sec: f64,
         prefer_vaapi: bool,
         max_video_size: Option<(u32, u32)>,
-        reopen_source: Option<VideoBackingSource>,
+        source: VideoSource,
         dmabuf_importer: Option<EglDmaBufImporter>,
-        dmabuf_disabled: bool,
         current_egl_image: *mut c_void,
         _current_dmabuf: Option<DmaBufFrame>,
     },
@@ -79,6 +76,76 @@ pub struct GpuTexture {
 }
 
 impl GpuTexture {
+    /// Video texture of a `.tex` file, streamed from disk when it is stored uncompressed.
+    pub fn from_video_layout(
+        gl: &glow::Context,
+        layout: &TexLayout,
+        bytes: &AssetBytes,
+        prefer_vaapi: bool,
+        dmabuf_importer: Option<EglDmaBufImporter>,
+        max_video_size: Option<(u32, u32)>,
+    ) -> Result<Self> {
+        let mip0 = &layout.pages[0][0];
+        let source = if mip0.lz4_size.is_none() {
+            let start = bytes.range.start as u64;
+            VideoSource::FileRange {
+                path: bytes.file.clone(),
+                start: start + mip0.range.start as u64,
+                end: start + mip0.range.end as u64,
+            }
+        } else {
+            VideoSource::Memory(Arc::new(mip0.read(bytes)?.into_owned()))
+        };
+        Self::create_lazy_video(
+            gl,
+            source,
+            layout.img_width,
+            layout.img_height,
+            layout.flags,
+            prefer_vaapi,
+            dmabuf_importer,
+            max_video_size,
+        )
+    }
+
+    /// Stand-in with the final sizes and frames while the pixels are still being decoded.
+    /// `tex` stays owned by the caller, the whole value is replaced after the upload.
+    pub fn pending(tex: glow::Texture, layout: &TexLayout) -> Self {
+        let (mip0_w, mip0_h) = (layout.pages[0][0].width, layout.pages[0][0].height);
+        let encoded = layout.free_image_format >= 0;
+        let or_mip0 = |v: u32, mip: u32| if v > 0 { v } else { mip };
+        let img_width = or_mip0(layout.img_width, mip0_w);
+        let img_height = or_mip0(layout.img_height, mip0_h);
+        // same rule as the padding crop in `upload_tex_file`
+        let cropped = !encoded
+            && layout.sprite_frames.is_empty()
+            && img_width <= mip0_w
+            && img_height <= mip0_h
+            && (img_width < mip0_w || img_height < mip0_h);
+        let (tex_width, tex_height) = if encoded {
+            (mip0_w, mip0_h)
+        } else if cropped {
+            (img_width, img_height)
+        } else {
+            (or_mip0(layout.tex_width, mip0_w), or_mip0(layout.tex_height, mip0_h))
+        };
+        Self {
+            tex,
+            tex_width,
+            tex_height,
+            img_width,
+            img_height,
+            native_width: img_width,
+            native_height: img_height,
+            format: if encoded { TexFormat::Rgba8888 } else { layout.format },
+            flags: layout.flags,
+            sprite_frames: layout.sprite_frames.clone(),
+            gif_width: layout.gif_width,
+            gif_height: layout.gif_height,
+            animated: AnimatedTexSource::Static,
+        }
+    }
+
     /// Upload a parsed Wallpaper Engine `.tex` file directly to OpenGL without CPU
     /// decompression of DXT1/DXT3/DXT5/BC7 blocks.
     pub fn upload_tex_file(
@@ -91,7 +158,7 @@ impl GpuTexture {
         match &tex_file.payload {
             TexPayload::VideoMp4(mp4_bytes) => Self::create_lazy_video(
                 gl,
-                VideoBackingSource::Memory(mp4_bytes.clone()),
+                VideoSource::Memory(Arc::new(mp4_bytes.clone())),
                 tex_file.img_width,
                 tex_file.img_height,
                 tex_file.flags,
@@ -231,7 +298,7 @@ impl GpuTexture {
         if matches!(ext.as_str(), "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v") {
             return Self::create_lazy_video(
                 gl,
-                VideoBackingSource::File(path.to_path_buf()),
+                VideoSource::File(path.to_path_buf()),
                 0,
                 0,
                 TexFlags::CLAMP_UVS,
@@ -278,7 +345,7 @@ impl GpuTexture {
     #[allow(clippy::too_many_arguments)]
     fn create_lazy_video(
         gl: &glow::Context,
-        source: VideoBackingSource,
+        source: VideoSource,
         hint_width: u32,
         hint_height: u32,
         flags: TexFlags,
@@ -303,64 +370,70 @@ impl GpuTexture {
             gif_width: nat_w,
             gif_height: nat_h,
             animated: AnimatedTexSource::LazyVideo {
-                source: Some(source),
+                source,
                 prefer_vaapi,
                 dmabuf_importer,
                 max_video_size,
+                opening: None,
                 failed: false,
             },
         })
     }
 
-    /// Materialize a `LazyVideo` decoder and bind its initial frame (zero-copy VA-API DMABUF
-    /// when available, otherwise RGBA upload). Called ONLY when the layer is actually visible!
+    /// Start opening a `LazyVideo` in the background. [`Self::update`] waits for it, so several
+    /// videos that become visible in the same frame open in parallel.
+    pub fn prepare(&mut self) {
+        if let AnimatedTexSource::LazyVideo {
+            source,
+            prefer_vaapi,
+            dmabuf_importer,
+            max_video_size,
+            opening,
+            failed,
+        } = &mut self.animated
+            && opening.is_none()
+            && !*failed
+        {
+            match VideoWorker::start(
+                source.clone(),
+                *prefer_vaapi,
+                *max_video_size,
+                dmabuf_importer.is_some(),
+            ) {
+                Ok(worker) => *opening = Some(worker),
+                Err(e) => {
+                    warn!(error = %e, "failed starting video texture thread");
+                    *failed = true;
+                }
+            }
+        }
+    }
+
+    /// Wait for the decoder of a `LazyVideo` and bind its first frame.
     fn materialize_lazy_video(&mut self, gl: &glow::Context) -> bool {
+        self.prepare();
         let AnimatedTexSource::LazyVideo {
             source,
             prefer_vaapi,
             dmabuf_importer,
             max_video_size,
+            opening,
             failed,
         } = &mut self.animated
         else {
             return false;
         };
-        if *failed {
-            return false;
-        }
-        let Some(backing) = source.take() else {
-            *failed = true;
+        let Some(mut worker) = opening.take() else {
             return false;
         };
-        let prefer_vaapi = *prefer_vaapi;
-        let dmabuf_importer = dmabuf_importer.clone();
-        let max_video_size = *max_video_size;
-
-        let open_res = match &backing {
-            VideoBackingSource::Memory(bytes) => {
-                VideoDecoder::open_memory(bytes.clone(), prefer_vaapi)
-            }
-            VideoBackingSource::File(path) => VideoDecoder::open_file(path, prefer_vaapi),
-        };
-        let mut decoder = match open_res {
-            Ok(d) => d,
+        let info = match worker.wait_opened() {
+            Ok(info) => info,
             Err(e) => {
                 warn!(error = %e, "failed lazily opening video texture decoder");
-                if let AnimatedTexSource::LazyVideo { failed, source, .. } = &mut self.animated {
-                    *source = Some(backing);
-                    *failed = true;
-                }
+                *failed = true;
                 return false;
             }
         };
-
-        if let Some((max_w, max_h)) = max_video_size {
-            if max_w > 0 && max_h > 0 {
-                decoder.set_max_output_size(max_w, max_h);
-            }
-        }
-
-        let info = decoder.info();
         let fps = if info.fps.is_finite() && info.fps > 1.0 {
             info.fps.min(60.0)
         } else {
@@ -371,124 +444,112 @@ impl GpuTexture {
             self.native_height = info.height;
         }
 
-        let mut dmabuf_disabled = false;
-        let mut current_egl_image: *mut c_void = std::ptr::null_mut();
-        let mut current_dmabuf: Option<DmaBufFrame> = None;
-        let mut bound_initial = false;
-
-        // Fast path: zero-copy VA-API VPP DMABUF -> EGLImageKHR -> GL_TEXTURE_2D
-        if info.hw_backend == HwBackend::Vaapi
-            && let Some(ref importer) = dmabuf_importer
-        {
-            match decoder.next_frame_dmabuf() {
-                Ok(DecodedFrame::DmaBuf(dmabuf)) => {
-                    match importer.import_dmabuf_into_tex2d(gl, self.tex, &dmabuf, self.flags) {
-                        Ok(egl_img) => {
-                            let w = dmabuf.width.max(1);
-                            let h = dmabuf.height.max(1);
-                            debug!(
-                                fourcc = %dmabuf.fourcc_str(),
-                                width = w,
-                                height = h,
-                                native = %format!("{}x{}", self.native_width, self.native_height),
-                                fps,
-                                "lazily initialized zero-copy VA-API DMABUF EGLImage video texture"
-                            );
-                            self.tex_width = w;
-                            self.tex_height = h;
-                            self.img_width = w;
-                            self.img_height = h;
-                            current_egl_image = egl_img;
-                            current_dmabuf = Some(dmabuf);
-                            bound_initial = true;
-                        }
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "initial DMABUF EGLImage import failed; falling back to RGBA video upload"
-                            );
-                            dmabuf_disabled = true;
-                        }
-                    }
-                }
-                Ok(DecodedFrame::Rgba {
-                    width,
-                    height,
-                    data,
-                    ..
-                }) => {
-                    self.tex_width = 0;
-                    self.tex_height = 0;
-                    upload_video_rgba8_update(
-                        gl,
-                        self.tex,
-                        &mut self.tex_width,
-                        &mut self.tex_height,
-                        &mut self.img_width,
-                        &mut self.img_height,
-                        width,
-                        height,
-                        &data,
-                        self.flags,
-                    );
-                    if !decoder.info().hw_accel {
-                        dmabuf_disabled = true;
-                    }
-                    bound_initial = true;
-                }
-                Err(e) => {
-                    warn!(error = %e, "initial next_frame_dmabuf failed; trying RGBA fallback");
-                    dmabuf_disabled = true;
-                }
-            }
-        }
-
-        if !bound_initial {
-            match decoder.next_frame_rgba() {
-                Ok((w, h, rgba, _)) => {
-                    self.tex_width = 0;
-                    self.tex_height = 0;
-                    upload_video_rgba8_update(
-                        gl,
-                        self.tex,
-                        &mut self.tex_width,
-                        &mut self.tex_height,
-                        &mut self.img_width,
-                        &mut self.img_height,
-                        w,
-                        h,
-                        &rgba,
-                        self.flags,
-                    );
-                }
-                Err(e) => {
-                    warn!(error = %e, "failed decoding initial RGBA frame for lazy video");
-                    if let AnimatedTexSource::LazyVideo { failed, source, .. } = &mut self.animated {
-                        *source = Some(backing);
-                        *failed = true;
-                    }
-                    return false;
-                }
-            }
-        }
-
-        let updated_info = decoder.info();
-        let is_vaapi = updated_info.hw_backend == HwBackend::Vaapi;
+        self.tex_width = 0;
+        self.tex_height = 0;
         self.animated = AnimatedTexSource::Video {
-            decoder,
-            info: updated_info,
+            worker,
             accum_sec: 0.0,
             frame_interval_sec: 1.0 / fps,
             inactive_sec: 0.0,
-            prefer_vaapi,
-            max_video_size,
-            reopen_source: Some(backing),
-            dmabuf_importer,
-            dmabuf_disabled: dmabuf_disabled || !is_vaapi,
-            current_egl_image,
-            _current_dmabuf: current_dmabuf,
+            prefer_vaapi: *prefer_vaapi,
+            max_video_size: *max_video_size,
+            source: source.clone(),
+            dmabuf_importer: dmabuf_importer.take(),
+            current_egl_image: std::ptr::null_mut(),
+            _current_dmabuf: None,
         };
-        true
+        // a frame that cant be imported switches the decoder to RGBA, at most one more DMABUF
+        // frame is already on its way then
+        (0..3).any(|_| self.show_next_video_frame(gl))
+    }
+
+    /// Show the frame at `seconds` of an open video.
+    pub fn seek_video(&mut self, gl: &glow::Context, seconds: f32) -> bool {
+        let AnimatedTexSource::Video { worker, accum_sec, .. } = &mut self.animated else {
+            return false;
+        };
+        worker.seek(f64::from(seconds));
+        *accum_sec = 0.0;
+        self.show_next_video_frame(gl)
+    }
+
+    /// Take the next decoded frame and bind it to `self.tex`.
+    fn show_next_video_frame(&mut self, gl: &glow::Context) -> bool {
+        let AnimatedTexSource::Video {
+            worker,
+            dmabuf_importer,
+            current_egl_image,
+            _current_dmabuf,
+            ..
+        } = &mut self.animated
+        else {
+            return false;
+        };
+        let old_egl_image = *current_egl_image;
+        match worker.next_frame() {
+            Ok(DecodedFrame::DmaBuf(dmabuf)) => {
+                let Some(importer) = dmabuf_importer.as_ref() else {
+                    return false;
+                };
+                match importer.import_dmabuf_into_tex2d(gl, self.tex, &dmabuf, self.flags) {
+                    Ok(new_egl_image) => {
+                        self.tex_width = dmabuf.width.max(1);
+                        self.tex_height = dmabuf.height.max(1);
+                        self.img_width = self.tex_width;
+                        self.img_height = self.tex_height;
+                        // the old image may only go away after the new one is bound
+                        *current_egl_image = new_egl_image;
+                        *_current_dmabuf = Some(dmabuf);
+                        importer.destroy_image(old_egl_image);
+                        true
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "DMABUF EGLImage import failed; falling back to RGBA video upload");
+                        worker.disable_dmabuf();
+                        *current_egl_image = std::ptr::null_mut();
+                        *_current_dmabuf = None;
+                        importer.destroy_image(old_egl_image);
+                        // the next RGBA upload has to reallocate the texture storage
+                        self.tex_width = 0;
+                        self.tex_height = 0;
+                        false
+                    }
+                }
+            }
+            Ok(DecodedFrame::Rgba {
+                width,
+                height,
+                data,
+                ..
+            }) => {
+                if !old_egl_image.is_null() {
+                    *current_egl_image = std::ptr::null_mut();
+                    *_current_dmabuf = None;
+                    if let Some(importer) = dmabuf_importer.as_ref() {
+                        importer.destroy_image(old_egl_image);
+                    }
+                    self.tex_width = 0;
+                    self.tex_height = 0;
+                }
+                upload_video_rgba8_update(
+                    gl,
+                    self.tex,
+                    &mut self.tex_width,
+                    &mut self.tex_height,
+                    &mut self.img_width,
+                    &mut self.img_height,
+                    width,
+                    height,
+                    &data,
+                    self.flags,
+                );
+                true
+            }
+            Err(e) => {
+                warn!(error = %e, "failed decoding next video texture frame");
+                false
+            }
+        }
     }
 
     /// Release hardware VA-API decoder resources if this video texture has been hidden
@@ -501,9 +562,8 @@ impl GpuTexture {
         let should_release = match &mut self.animated {
             AnimatedTexSource::Video {
                 inactive_sec,
-                reopen_source,
                 ..
-            } if reopen_source.is_some() => {
+            } => {
                 *inactive_sec += dt as f64;
                 *inactive_sec >= 2.0
             }
@@ -516,11 +576,11 @@ impl GpuTexture {
         if let AnimatedTexSource::Video {
             prefer_vaapi,
             max_video_size,
-            reopen_source,
+            source,
             dmabuf_importer,
             current_egl_image,
             _current_dmabuf,
-            decoder,
+            worker,
             ..
         } = prev
         {
@@ -546,13 +606,14 @@ impl GpuTexture {
                 }
             }
             drop(_current_dmabuf);
-            drop(decoder);
+            worker.detach();
             debug!("released idle hidden video decoder back to LazyVideo");
             self.animated = AnimatedTexSource::LazyVideo {
-                source: reopen_source,
+                source,
                 prefer_vaapi,
                 dmabuf_importer,
                 max_video_size,
+                opening: None,
                 failed: false,
             };
         }
@@ -578,6 +639,26 @@ impl GpuTexture {
         })
     }
 
+    /// Upload a square RGBA8 album cover.
+    pub fn from_cover(gl: &glow::Context, cover: &MediaCover) -> Result<Self> {
+        let side = cover.side;
+        Ok(Self {
+            tex: upload_rgba8_texture(gl, side, side, &cover.rgba, TexFlags::CLAMP_UVS)?,
+            tex_width: side,
+            tex_height: side,
+            img_width: side,
+            img_height: side,
+            native_width: side,
+            native_height: side,
+            format: TexFormat::Rgba8888,
+            flags: TexFlags::CLAMP_UVS,
+            sprite_frames: Vec::new(),
+            gif_width: side,
+            gif_height: side,
+            animated: AnimatedTexSource::Static,
+        })
+    }
+
     /// Returns `true` if this texture is backed by a video, animated GIF, or sprite sheet.
     pub fn is_animated(&self) -> bool {
         !matches!(self.animated, AnimatedTexSource::Static) || !self.sprite_frames.is_empty()
@@ -588,7 +669,6 @@ impl GpuTexture {
         matches!(
             self.animated,
             AnimatedTexSource::Video {
-                dmabuf_disabled: false,
                 current_egl_image,
                 ..
             } if !current_egl_image.is_null()
@@ -608,15 +688,9 @@ impl GpuTexture {
         match &mut self.animated {
             AnimatedTexSource::Static | AnimatedTexSource::LazyVideo { .. } => false,
             AnimatedTexSource::Video {
-                decoder,
-                info,
                 accum_sec,
                 frame_interval_sec,
                 inactive_sec,
-                dmabuf_importer,
-                dmabuf_disabled,
-                current_egl_image,
-                _current_dmabuf,
                 ..
             } => {
                 *inactive_sec = 0.0;
@@ -626,116 +700,7 @@ impl GpuTexture {
                 }
                 // Consume one interval (cap catch-up so stalls never decode bursts)
                 *accum_sec = (*accum_sec - *frame_interval_sec).min(*frame_interval_sec);
-
-                // Zero-copy VA-API VPP DMABUF -> EGLImageKHR -> GL_TEXTURE_2D fast path
-                if !*dmabuf_disabled
-                    && info.hw_backend == HwBackend::Vaapi
-                    && let Some(importer) = dmabuf_importer.as_ref()
-                {
-                    match decoder.next_frame_dmabuf() {
-                        Ok(DecodedFrame::DmaBuf(dmabuf)) => {
-                            match importer.import_dmabuf_into_tex2d(gl, self.tex, &dmabuf, self.flags)
-                            {
-                                Ok(new_egl_image) => {
-                                    // Destroy previous EGLImage & drop previous DmaBufFrame ONLY AFTER
-                                    // the new EGLImage is bound to `self.tex`!
-                                    let old_egl_image = *current_egl_image;
-                                    *current_egl_image = new_egl_image;
-                                    *_current_dmabuf = Some(dmabuf);
-                                    if !old_egl_image.is_null() {
-                                        importer.destroy_image(old_egl_image);
-                                    }
-                                    if let Some(ref cur) = *_current_dmabuf {
-                                        self.tex_width = cur.width.max(1);
-                                        self.tex_height = cur.height.max(1);
-                                        self.img_width = cur.width.max(1);
-                                        self.img_height = cur.height.max(1);
-                                    }
-                                    return true;
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        error = %e,
-                                        "DMABUF EGLImage import failed during update; disabling DMABUF and falling back to RGBA"
-                                    );
-                                    *dmabuf_disabled = true;
-                                    // Release any previous EGLImage before switching texture storage to RGBA.
-                                    let old_egl_image = *current_egl_image;
-                                    *current_egl_image = std::ptr::null_mut();
-                                    *_current_dmabuf = None;
-                                    if !old_egl_image.is_null() {
-                                        importer.destroy_image(old_egl_image);
-                                    }
-                                    // Force full tex_image_2d reallocation on next RGBA upload.
-                                    self.tex_width = 0;
-                                    self.tex_height = 0;
-                                    return false;
-                                }
-                            }
-                        }
-                        Ok(DecodedFrame::Rgba {
-                            width,
-                            height,
-                            data,
-                            ..
-                        }) => {
-                            if !current_egl_image.is_null() {
-                                let old = *current_egl_image;
-                                *current_egl_image = std::ptr::null_mut();
-                                *_current_dmabuf = None;
-                                importer.destroy_image(old);
-                                self.tex_width = 0;
-                                self.tex_height = 0;
-                            }
-                            let cur_info = decoder.info();
-                            if cur_info.hw_backend != HwBackend::Vaapi {
-                                info.hw_accel = cur_info.hw_accel;
-                                info.hw_backend = cur_info.hw_backend;
-                                *dmabuf_disabled = true;
-                            }
-                            upload_video_rgba8_update(
-                                gl,
-                                self.tex,
-                                &mut self.tex_width,
-                                &mut self.tex_height,
-                                &mut self.img_width,
-                                &mut self.img_height,
-                                width,
-                                height,
-                                &data,
-                                self.flags,
-                            );
-                            return true;
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "failed decoding next DMABUF video texture frame");
-                            return false;
-                        }
-                    }
-                }
-
-                // Software / RGBA fallback path (skip glGenerateMipmap to keep fallback fast!)
-                match decoder.next_frame_rgba() {
-                    Ok((w, h, rgba, _)) => {
-                        upload_video_rgba8_update(
-                            gl,
-                            self.tex,
-                            &mut self.tex_width,
-                            &mut self.tex_height,
-                            &mut self.img_width,
-                            &mut self.img_height,
-                            w,
-                            h,
-                            &rgba,
-                            self.flags,
-                        );
-                        true
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "failed decoding next video texture frame");
-                        false
-                    }
-                }
+                self.show_next_video_frame(gl)
             }
             AnimatedTexSource::Gif {
                 image,

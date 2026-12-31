@@ -65,6 +65,12 @@ pub struct PerfConfig {
     pub gpu_budget_ms: f32,
     /// Maximum particles per emitter before LOD capping (default 4096).
     pub max_particles_per_emitter: usize,
+    /// Playback speed multiplier (0.25..=2.0, default 1.0).
+    pub playback_speed: f32,
+    /// Particle density scale (0.1..=1.0, default 1.0).
+    pub particle_density: f32,
+    /// Force-disable scene bloom post-processing pass.
+    pub disable_bloom: bool,
 }
 
 impl Default for PerfConfig {
@@ -77,7 +83,10 @@ impl Default for PerfConfig {
             dpms_pause: true,
             fullscreen_pause: true,
             gpu_budget_ms: 6.0,
-            max_particles_per_emitter: 4096,
+            max_particles_per_emitter: 32768,
+            playback_speed: 1.0,
+            particle_density: 1.0,
+            disable_bloom: false,
         }
     }
 }
@@ -104,6 +113,10 @@ pub struct CliArgs {
     pub stats_interval: Option<u32>,
     /// Render layer override (background, bottom, top, overlay) for testing.
     pub layer: String,
+    /// File written atomically after the first Wayland frame is presented (zero-flash hotswap).
+    pub ready_file: Option<PathBuf>,
+    /// Visual diff command: compare <ref.png> <cand.png> [diff_out.png].
+    pub compare: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
 impl Default for CliArgs {
@@ -125,6 +138,8 @@ impl Default for CliArgs {
             verify_all: false,
             stats_interval: None,
             layer: "background".to_string(),
+            ready_file: None,
+            compare: None,
         }
     }
 }
@@ -162,8 +177,9 @@ impl CliArgs {
                          --fps <N> --silent --volume <0-100> --noautomute --disable-particles --disable-mouse --disable-parallax\n\
                          --no-fullscreen-pause --set-property <k=v> --list-properties <ID> --assets-dir <DIR>\n\
                          Optimization & Testing flags:\n\
-                         --max-render-height <PX> --effect-scale <0.25..1.0> --no-static-cache --layer <background|top|overlay>\n\
-                         --headless-render <ID> <OUT.png> [FRAMES] --verify-all --stats <SEC>"
+                         --max-render-height <PX> --effect-scale <0.25..1.0> --particle-density <0.1..1.0> --speed <0.25..2.0>\n\
+                         --no-bloom --no-static-cache --layer <background|top|overlay> --ready-file <PATH>\n\
+                         --headless-render <ID> <OUT.png> [FRAMES] --compare <REF> <CAND> [DIFF] --verify-all --stats <SEC>"
                     );
                     std::process::exit(0);
                 }
@@ -191,6 +207,31 @@ impl CliArgs {
                         .parse::<f32>()
                         .unwrap_or(1.0)
                         .clamp(0.25, 1.0);
+                }
+                "--speed" => {
+                    out.perf.playback_speed = next(&mut i, a)?
+                        .parse::<f32>()
+                        .unwrap_or(1.0)
+                        .clamp(0.25, 2.0);
+                }
+                "--particle-density" => {
+                    out.perf.particle_density = next(&mut i, a)?
+                        .parse::<f32>()
+                        .unwrap_or(1.0)
+                        .clamp(0.1, 1.0);
+                }
+                "--no-bloom" => out.perf.disable_bloom = true,
+                "--ready-file" => out.ready_file = Some(PathBuf::from(next(&mut i, a)?)),
+                "--compare" => {
+                    let ref_p = PathBuf::from(next(&mut i, a)?);
+                    let cand_p = PathBuf::from(next(&mut i, a)?);
+                    let diff_p = if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                        i += 1;
+                        Some(PathBuf::from(args[i].clone()))
+                    } else {
+                        None
+                    };
+                    out.compare = Some((ref_p, cand_p, diff_p));
                 }
                 "--assets-dir" => out.assets_dir = Some(PathBuf::from(next(&mut i, a)?)),
                 "--workshop-dir" => out.workshop_dir = Some(PathBuf::from(next(&mut i, a)?)),

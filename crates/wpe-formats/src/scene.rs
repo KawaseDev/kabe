@@ -2,7 +2,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 use glam::{Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
-use wpe_core::{UserPropValue, UserProperties, parse_vec2, parse_vec3, parse_vec4, strip_bom};
+use wpe_core::{UserPropValue, UserProperties, parse_vec2, parse_vec3, parse_vec4, sanitize_jsonc};
 
 /// User-property binding on a dynamic Wallpaper Engine scene/material value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,27 +306,122 @@ impl FromWeValue for ShaderValue {
     }
 }
 
+/// Optional cubic Bezier tangent handle offset relative to a keyframe's `(frame, value)`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BezierHandle {
+    pub enabled: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
 /// A single keyframe on a Wallpaper Engine property timeline animation channel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimelineKeyframe {
     pub frame: f32,
     pub value: f32,
+    pub front: BezierHandle,
+    pub back: BezierHandle,
 }
 
-/// Property timeline keyframe animation (`"animation": { "c0": [...], "options": { "fps", "length", "mode" } }`).
+/// Property timeline keyframe animation (`"animation": { "c0": [...], "options": { "fps", "length", "mode", "wraploop" } }`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineAnim {
     pub fps: f32,
     pub length: f32,
     pub mode: String,
+    pub wrap_loop: bool,
     pub relative: bool,
+    /// Name scripts find the animation by.
+    pub name: String,
+    pub start_paused: bool,
+    /// Property whose animation drives this one when both are in a group.
+    pub parent: Option<String>,
     pub channels: Vec<Vec<TimelineKeyframe>>,
+}
+
+#[inline]
+fn cubic_bezier(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let inv = 1.0 - u;
+    let inv2 = inv * inv;
+    let u2 = u * u;
+    inv2 * inv * p0 + 3.0 * inv2 * u * p1 + 3.0 * inv * u2 * p2 + u2 * u * p3
+}
+
+#[inline]
+fn cubic_bezier_deriv(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let inv = 1.0 - u;
+    3.0 * inv * inv * (p1 - p0) + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (p3 - p2)
+}
+
+fn interpolate_timeline_segment(k0: TimelineKeyframe, k1: TimelineKeyframe, frame: f32) -> f32 {
+    let span = k1.frame - k0.frame;
+    if span <= 1e-6 {
+        return k1.value;
+    }
+    let t_lin = ((frame - k0.frame) / span).clamp(0.0, 1.0);
+    if !k0.front.enabled && !k1.back.enabled {
+        return k0.value + (k1.value - k0.value) * t_lin;
+    }
+
+    let p0x = k0.frame;
+    let p0y = k0.value;
+    let p3x = k1.frame;
+    let p3y = k1.value;
+    let p1x = if k0.front.enabled {
+        (p0x + k0.front.x).clamp(p0x, p3x)
+    } else {
+        p0x + span / 3.0
+    };
+    let p1y = if k0.front.enabled {
+        p0y + k0.front.y
+    } else {
+        p0y + (p3y - p0y) / 3.0
+    };
+    let p2x = if k1.back.enabled {
+        (p3x + k1.back.x).clamp(p0x, p3x)
+    } else {
+        p3x - span / 3.0
+    };
+    let p2y = if k1.back.enabled {
+        p3y + k1.back.y
+    } else {
+        p3y - (p3y - p0y) / 3.0
+    };
+
+    // Solve `Bx(u) = frame` using safeguarded Newton-Raphson + bisection.
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut u = t_lin;
+    for _ in 0..8 {
+        let bx = cubic_bezier(p0x, p1x, p2x, p3x, u);
+        let err = bx - frame;
+        if err.abs() <= 1e-5 * span.max(1.0) {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let dbx = cubic_bezier_deriv(p0x, p1x, p2x, p3x, u);
+        let next = if dbx.abs() > 1e-6 {
+            u - err / dbx
+        } else {
+            0.5 * (lo + hi)
+        };
+        u = if next > lo && next < hi {
+            next
+        } else {
+            0.5 * (lo + hi)
+        };
+    }
+    cubic_bezier(p0y, p1y, p2y, p3y, u)
 }
 
 impl TimelineAnim {
     /// Sample animation channel `ch` (`0 = c0`, `1 = c1`, `2 = c2`, `3 = c3`) at `time_sec`.
-    /// Supports `"loop"`, `"mirror"`, and `"single"` (clamped at `length`) wrapping modes
-    /// with smooth/linear interpolation between sorted keyframes.
+    /// Supports `"loop"`, `"mirror"`, and `"single"` wrapping modes, optional `wraploop`,
+    /// and cubic Bezier tangent handles with linear fallback.
     pub fn sample_channel(&self, ch: usize, time_sec: f32) -> Option<f32> {
         let kfs = self.channels.get(ch)?;
         if kfs.is_empty() {
@@ -381,11 +476,22 @@ impl TimelineAnim {
             }
         };
 
-        if frame <= kfs[0].frame {
-            return Some(kfs[0].value);
-        }
+        let first = kfs[0];
         let last = kfs[kfs.len() - 1];
+        if frame <= first.frame {
+            if self.wrap_loop && length > last.frame {
+                let mut prev = last;
+                prev.frame -= length;
+                return Some(interpolate_timeline_segment(prev, first, frame));
+            }
+            return Some(first.value);
+        }
         if frame >= last.frame {
+            if self.wrap_loop && length > last.frame {
+                let mut next = first;
+                next.frame += length;
+                return Some(interpolate_timeline_segment(last, next, frame));
+            }
             return Some(last.value);
         }
 
@@ -394,12 +500,7 @@ impl TimelineAnim {
         let lo = hi.saturating_sub(1);
         let k0 = kfs[lo];
         let k1 = kfs[hi.min(kfs.len() - 1)];
-        let span = k1.frame - k0.frame;
-        if span <= 1e-6 {
-            return Some(k1.value);
-        }
-        let t = ((frame - k0.frame) / span).clamp(0.0, 1.0);
-        Some(k0.value + (k1.value - k0.value) * t)
+        Some(interpolate_timeline_segment(k0, k1, frame))
     }
 }
 
@@ -604,6 +705,27 @@ impl DynamicVal<ShaderValue> {
     }
 }
 
+fn parse_bezier_handle(v: Option<&Value>) -> BezierHandle {
+    let Some(obj) = v.and_then(Value::as_object) else {
+        return BezierHandle::default();
+    };
+    let enabled = obj
+        .get("enabled")
+        .map(|b| bool::from_json_value(b, false))
+        .unwrap_or(false);
+    let x = obj
+        .get("x")
+        .map(|n| f32::from_json_value(n, 0.0))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let y = obj
+        .get("y")
+        .map(|n| f32::from_json_value(n, 0.0))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    BezierHandle { enabled, x, y }
+}
+
 fn parse_timeline_anim(v: &Value) -> Option<TimelineAnim> {
     let obj = v.as_object()?;
     let opts = obj.get("options").and_then(|o| o.as_object());
@@ -623,6 +745,10 @@ fn parse_timeline_anim(v: &Value) -> Option<TimelineAnim> {
         .filter(|s| !s.is_empty())
         .unwrap_or("loop")
         .to_string();
+    let wrap_loop = opts
+        .and_then(|o| o.get("wraploop"))
+        .map(|w| bool::from_json_value(w, false))
+        .unwrap_or(false);
     let relative = obj
         .get("relative")
         .map(|r| bool::from_json_value(r, false))
@@ -649,7 +775,14 @@ fn parse_timeline_anim(v: &Value) -> Option<TimelineAnim> {
                         .unwrap_or(0.0);
                     if frame.is_finite() && value.is_finite() {
                         max_frame = max_frame.max(frame);
-                        kfs.push(TimelineKeyframe { frame, value });
+                        let front = parse_bezier_handle(kobj.get("front"));
+                        let back = parse_bezier_handle(kobj.get("back"));
+                        kfs.push(TimelineKeyframe {
+                            frame,
+                            value,
+                            front,
+                            back,
+                        });
                     }
                 }
             }
@@ -673,7 +806,19 @@ fn parse_timeline_anim(v: &Value) -> Option<TimelineAnim> {
         fps,
         length,
         mode,
+        wrap_loop,
         relative,
+        name: opts
+            .and_then(|o| o.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        start_paused: opts
+            .and_then(|o| o.get("startpaused"))
+            .is_some_and(|p| bool::from_json_value(p, false)),
+        parent: opts
+            .and_then(|o| o.get("parent")?.get("key")?.as_str())
+            .map(str::to_string),
         channels,
     })
 }
@@ -763,10 +908,14 @@ pub struct SceneGeneral {
     pub camera_shake_roughness: DynamicVal<f32>,
     pub camera_shake_speed: DynamicVal<f32>,
     pub orthogonal_projection: OrthogonalProjection,
+    /// True when `orthogonalprojection` is explicitly `null` or absent in `scene.json` (3D perspective scene).
+    pub is_3d_perspective: bool,
     pub fov: f32,
+    /// Field of view of perspective particles in a 2D scene.
+    pub perspective_override_fov: Option<f32>,
     pub nearz: f32,
     pub farz: f32,
-    pub zoom: f32,
+    pub zoom: DynamicVal<f32>,
 }
 
 impl Default for SceneGeneral {
@@ -790,10 +939,12 @@ impl Default for SceneGeneral {
             camera_shake_roughness: DynamicVal::constant(1.0),
             camera_shake_speed: DynamicVal::constant(3.0),
             orthogonal_projection: OrthogonalProjection::default(),
+            is_3d_perspective: false,
             fov: 50.0,
+            perspective_override_fov: None,
             nearz: 0.01,
             farz: 10000.0,
-            zoom: 1.0,
+            zoom: DynamicVal::constant(1.0),
         }
     }
 }
@@ -844,6 +995,9 @@ pub struct ImageObject {
     pub clamp_uvs: bool,
     pub perspective: bool,
     pub solid: bool,
+    pub shape: Option<String>,
+    pub sprite: bool,
+    pub camera_relative: bool,
     pub instance_textures: Vec<Option<String>>,
     pub instance_override: Option<Value>,
     pub effects: Vec<ObjectEffect>,
@@ -861,6 +1015,9 @@ pub struct ParticleInstanceOverride {
     pub rate: Option<DynamicVal<f32>>,
     pub size: Option<DynamicVal<f32>>,
     pub speed: Option<DynamicVal<f32>>,
+    pub controlpoints: [Option<DynamicVal<Vec3>>; 8],
+    pub controlpoint_angles: [Option<DynamicVal<Vec3>>; 8],
+    pub brightness: Option<DynamicVal<f32>>,
     pub override_texture: Option<String>,
     pub raw: Option<Value>,
 }
@@ -887,9 +1044,18 @@ pub struct TextObject {
     pub vertical_align: String,
     pub padding: f32,
     pub padding_xy: Vec2,
+    /// Extra advance between characters and lines, in pixels.
+    pub spacing: Vec2,
     pub limit_width: bool,
-    pub max_width: f32,
+    pub max_width: DynamicVal<f32>,
+    pub limit_rows: bool,
+    pub max_rows: u32,
+    pub limit_use_ellipsis: bool,
+    /// Stretch wrapped lines to the full width.
+    pub block_align: bool,
+    pub color_blend_mode: i32,
     pub background_color: Vec3,
+    pub background_brightness: f32,
     pub opaque_background: bool,
     pub effects: Vec<ObjectEffect>,
 }
@@ -929,7 +1095,27 @@ pub struct SceneObject {
     pub visible: DynamicVal<bool>,
     pub parallax_depth: DynamicVal<Vec2>,
     pub lock_transforms: bool,
+    /// Receives cursor events ("Enable click events" in the editor).
+    pub solid: bool,
+    /// Set on camera objects: view zoom, the view is centered on the object's origin.
+    pub camera_zoom: Option<DynamicVal<f32>>,
     pub kind: ObjectKind,
+}
+
+/// Dynamic 3D light object parsed from `scene.json`.
+#[derive(Debug, Clone)]
+pub struct LightObject {
+    pub id: i32,
+    pub name: String,
+    pub light: String,
+    pub color: DynamicVal<Vec3>,
+    pub intensity: DynamicVal<f32>,
+    pub radius: DynamicVal<f32>,
+    pub exponent: DynamicVal<f32>,
+    pub cast_shadow: bool,
+    pub origin: DynamicVal<Vec3>,
+    pub angles: DynamicVal<Vec3>,
+    pub visible: DynamicVal<bool>,
 }
 
 /// Fully parsed `scene.json`.
@@ -938,11 +1124,12 @@ pub struct SceneData {
     pub camera: SceneCamera,
     pub general: SceneGeneral,
     pub objects: Vec<SceneObject>,
+    pub lights: Vec<LightObject>,
 }
 
 impl SceneData {
     pub fn parse_str(text: &str) -> Result<Self> {
-        let root: Value = serde_json::from_str(strip_bom(text))
+        let root: Value = serde_json::from_str(&sanitize_jsonc(text))
             .context("failed to parse scene.json as JSON")?;
         Self::from_json(&root)
     }
@@ -956,10 +1143,14 @@ impl SceneData {
         let camera = parse_camera(root.get("camera"));
         let general = parse_general(root.get("general"));
         let mut objects = Vec::new();
+        let mut lights = Vec::new();
         if let Some(arr) = root.get("objects").and_then(|o| o.as_array()) {
             objects.reserve(arr.len());
             for item in arr {
                 if let Some(obj) = item.as_object() {
+                    if obj.get("light").is_some_and(|v| !v.is_null()) {
+                        lights.push(parse_light_object(obj));
+                    }
                     objects.push(parse_scene_object(obj));
                 }
             }
@@ -968,6 +1159,7 @@ impl SceneData {
             camera,
             general,
             objects,
+            lights,
         })
     }
 }
@@ -1026,29 +1218,42 @@ fn parse_general(v: Option<&Value>) -> SceneGeneral {
     g.camera_shake_roughness = DynamicVal::parse_json(obj.get("camerashakeroughness"), 1.0);
     g.camera_shake_speed = DynamicVal::parse_json(obj.get("camerashakespeed"), 3.0);
 
-    if let Some(op) = obj.get("orthogonalprojection").and_then(|x| x.as_object()) {
-        g.orthogonal_projection = OrthogonalProjection {
-            width: op
-                .get("width")
-                .map(|v| f32::from_json_value(v, 1920.0))
-                .unwrap_or(1920.0),
-            height: op
-                .get("height")
-                .map(|v| f32::from_json_value(v, 1080.0))
-                .unwrap_or(1080.0),
-            auto: op
-                .get("auto")
-                .map(|v| bool::from_json_value(v, false))
-                .unwrap_or(false),
-        };
-    } else if let Some(b) = obj.get("orthogonalprojection").and_then(|x| x.as_bool()) {
-        g.orthogonal_projection.auto = b;
+    match obj.get("orthogonalprojection") {
+        Some(val) if val.is_object() => {
+            let op = val.as_object().unwrap();
+            g.orthogonal_projection = OrthogonalProjection {
+                width: op
+                    .get("width")
+                    .map(|v| f32::from_json_value(v, 1920.0))
+                    .unwrap_or(1920.0),
+                height: op
+                    .get("height")
+                    .map(|v| f32::from_json_value(v, 1080.0))
+                    .unwrap_or(1080.0),
+                auto: op
+                    .get("auto")
+                    .map(|v| bool::from_json_value(v, false))
+                    .unwrap_or(false),
+            };
+            g.is_3d_perspective = false;
+        }
+        Some(val) if val.is_boolean() => {
+            g.orthogonal_projection.auto = val.as_bool().unwrap_or(false);
+            g.is_3d_perspective = false;
+        }
+        _ => {
+            g.is_3d_perspective = true;
+        }
     }
 
     g.fov = obj
         .get("fov")
         .map(|v| f32::from_json_value(v, 50.0))
         .unwrap_or(50.0);
+    g.perspective_override_fov = obj
+        .get("perspectiveoverridefov")
+        .filter(|v| !v.is_null())
+        .map(|v| f32::from_json_value(v, 95.0));
     g.nearz = obj
         .get("nearz")
         .map(|v| f32::from_json_value(v, 0.01))
@@ -1057,15 +1262,12 @@ fn parse_general(v: Option<&Value>) -> SceneGeneral {
         .get("farz")
         .map(|v| f32::from_json_value(v, 10000.0))
         .unwrap_or(10000.0);
-    g.zoom = obj
-        .get("zoom")
-        .map(|v| f32::from_json_value(v, 1.0))
-        .unwrap_or(1.0);
+    g.zoom = DynamicVal::parse_json(obj.get("zoom"), 1.0);
 
     g
 }
 
-fn parse_scene_object(obj: &Map<String, Value>) -> SceneObject {
+pub fn parse_scene_object(obj: &Map<String, Value>) -> SceneObject {
     let id = obj
         .get("id")
         .map(|v| i32::from_json_value(v, 0))
@@ -1104,12 +1306,25 @@ fn parse_scene_object(obj: &Map<String, Value>) -> SceneObject {
         .map(|v| bool::from_json_value(v, false))
         .unwrap_or(false);
 
+    let camera_zoom = obj
+        .get("camera")
+        .filter(|v| !v.is_null())
+        .map(|_| DynamicVal::parse_json(obj.get("zoom"), 1.0));
+
     let has_text = obj.get("text").is_some_and(|v| !v.is_null());
     let image_model = obj
         .get("image")
         .or_else(|| obj.get("model"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
+    let is_quad_or_sprite = obj
+        .get("shape")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("quad"))
+        || obj
+            .get("sprite")
+            .map(|v| bool::from_json_value(v, false))
+            .unwrap_or(false);
     let has_particle = obj.get("particle").is_some_and(|v| !v.is_null());
     let has_sound = obj.get("sound").is_some_and(|v| !v.is_null());
 
@@ -1117,6 +1332,8 @@ fn parse_scene_object(obj: &Map<String, Value>) -> SceneObject {
         ObjectKind::Text(parse_text_object(obj))
     } else if let Some(model_path) = image_model {
         ObjectKind::Image(parse_image_object(obj, model_path))
+    } else if is_quad_or_sprite {
+        ObjectKind::Image(parse_image_object(obj, ""))
     } else if has_particle {
         ObjectKind::Particle(parse_particle_object(obj))
     } else if has_sound {
@@ -1137,6 +1354,8 @@ fn parse_scene_object(obj: &Map<String, Value>) -> SceneObject {
         visible,
         parallax_depth,
         lock_transforms,
+        solid: obj.get("solid").is_none_or(|v| bool::from_json_value(v, true)),
+        camera_zoom,
         kind,
     }
 }
@@ -1160,8 +1379,8 @@ fn parse_image_object(obj: &Map<String, Value>, model_path: &str) -> ImageObject
         .unwrap_or(Vec2::ZERO);
     let copy_background = obj
         .get("copybackground")
-        .map(|v| bool::from_json_value(v, false))
-        .unwrap_or(false);
+        .map(|v| bool::from_json_value(v, true))
+        .unwrap_or(true);
     let clamp_uvs = obj
         .get("clampuvs")
         .map(|v| bool::from_json_value(v, false))
@@ -1174,11 +1393,25 @@ fn parse_image_object(obj: &Map<String, Value>, model_path: &str) -> ImageObject
         .get("solid")
         .map(|v| bool::from_json_value(v, false))
         .unwrap_or(false);
+    let shape = obj
+        .get("shape")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let sprite = obj
+        .get("sprite")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
+    let camera_relative = obj
+        .get("camerarelative")
+        .map(|v| bool::from_json_value(v, false))
+        .unwrap_or(false);
 
-    let instance_override = obj.get("instanceoverride").cloned();
+    // image layers keep their per-layer material overrides (textures, usertextures, combos) in `instance`
+    let instance_override = obj.get("instance").or_else(|| obj.get("instanceoverride")).cloned();
     let mut instance_textures = Vec::new();
-    if let Some(tex_arr) = obj
-        .get("instanceoverride")
+    if let Some(tex_arr) = instance_override
+        .as_ref()
         .and_then(|v| v.get("textures"))
         .and_then(|v| v.as_array())
     {
@@ -1206,6 +1439,9 @@ fn parse_image_object(obj: &Map<String, Value>, model_path: &str) -> ImageObject
         clamp_uvs,
         perspective,
         solid,
+        shape,
+        sprite,
+        camera_relative,
         instance_textures,
         instance_override,
         effects,
@@ -1246,6 +1482,14 @@ fn parse_particle_object(obj: &Map<String, Value>) -> ParticleObject {
         if let Some(v) = ov.get("speed") {
             inst.speed = Some(DynamicVal::parse_json(Some(v), 1.0));
         }
+        let point = |name: String| {
+            ov.get(&name)
+                .filter(|v| !v.is_null())
+                .map(|v| DynamicVal::parse_json(Some(v), Vec3::ZERO))
+        };
+        inst.controlpoints = std::array::from_fn(|i| point(format!("controlpoint{i}")));
+        inst.controlpoint_angles = std::array::from_fn(|i| point(format!("controlpointangle{i}")));
+        inst.brightness = ov.get("brightness").map(|v| DynamicVal::parse_json(Some(v), 1.0));
         inst.override_texture = ov
             .get("overridetexture")
             .and_then(|v| v.as_str())
@@ -1297,10 +1541,26 @@ fn parse_text_object(obj: &Map<String, Value>) -> TextObject {
             .get("limitwidth")
             .map(|v| bool::from_json_value(v, false))
             .unwrap_or(false),
-        max_width: obj
-            .get("maxwidth")
-            .map(|v| f32::from_json_value(v, 0.0))
-            .unwrap_or(0.0),
+        spacing: obj
+            .get("spacing")
+            .map(|v| Vec2::from_json_value(v, Vec2::ZERO))
+            .unwrap_or(Vec2::ZERO),
+        max_width: DynamicVal::parse_json(obj.get("maxwidth"), 0.0),
+        limit_rows: obj
+            .get("limitrows")
+            .map(|v| bool::from_json_value(v, false))
+            .unwrap_or(false),
+        max_rows: obj
+            .get("maxrows")
+            .map(|v| i32::from_json_value(v, 0).max(0) as u32)
+            .unwrap_or(0),
+        limit_use_ellipsis: obj
+            .get("limituseellipsis")
+            .map(|v| bool::from_json_value(v, false))
+            .unwrap_or(false),
+        block_align: obj.get("blockalign").is_some_and(|v| bool::from_json_value(v, false)),
+        color_blend_mode: obj.get("colorBlendMode").map_or(0, |v| i32::from_json_value(v, 0)),
+        background_brightness: obj.get("backgroundbrightness").map_or(1.0, |v| f32::from_json_value(v, 1.0)),
         background_color: obj
             .get("backgroundcolor")
             .map(|v| Vec3::from_json_value(v, Vec3::ZERO))
@@ -1310,6 +1570,36 @@ fn parse_text_object(obj: &Map<String, Value>) -> TextObject {
             .map(|v| bool::from_json_value(v, false))
             .unwrap_or(false),
         effects: parse_object_effects(obj.get("effects")),
+    }
+}
+
+fn parse_light_object(obj: &Map<String, Value>) -> LightObject {
+    LightObject {
+        id: obj
+            .get("id")
+            .map(|v| i32::from_json_value(v, 0))
+            .unwrap_or(0),
+        name: obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        light: obj
+            .get("light")
+            .and_then(|v| v.as_str())
+            .unwrap_or("point")
+            .to_string(),
+        color: DynamicVal::parse_json(obj.get("color"), Vec3::ONE),
+        intensity: DynamicVal::parse_json(obj.get("intensity"), 1.0),
+        radius: DynamicVal::parse_json(obj.get("radius"), 100.0),
+        exponent: DynamicVal::parse_json(obj.get("exponent"), 2.0),
+        cast_shadow: obj
+            .get("castshadow")
+            .map(|v| bool::from_json_value(v, false))
+            .unwrap_or(false),
+        origin: DynamicVal::parse_json(obj.get("origin"), Vec3::ZERO),
+        angles: DynamicVal::parse_json(obj.get("angles"), Vec3::ZERO),
+        visible: DynamicVal::parse_json(obj.get("visible"), true),
     }
 }
 

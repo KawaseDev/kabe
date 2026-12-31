@@ -93,6 +93,14 @@ impl Fbo {
         }
     }
 
+    pub fn set_wrap(&self, gl: &glow::Context, mode: u32) {
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, mode as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, mode as i32);
+        }
+    }
+
     pub fn destroy(self, gl: &glow::Context) {
         unsafe {
             gl.delete_framebuffer(self.fbo);

@@ -6,12 +6,17 @@ use wpe_core::AssetResolver;
 use crate::analyzer::{analyze_shader, ShaderDeps};
 use crate::cache::{compute_cache_key, ShaderDiskCache};
 use crate::metadata::UniformMeta;
-use crate::preprocessor::{build_macro_table, extract_pair_metadata, preprocess_stage};
-use crate::typefix::{
-    find_written_variables, fix_hlsl_type_mismatches, hoist_and_structure_stage,
-    inject_at_main_exit, inject_at_main_start, rewrite_legacy_identifiers,
-    strip_comments_and_precision, GlslType, ParsedStage, ShaderStage, VarDeclInfo, VarType,
+use crate::hlsl::{self, Ty};
+use crate::preprocessor::{
+    build_macro_table, expand_includes_for_metadata, extract_pair_metadata, preprocess_stage,
 };
+use crate::typefix::{
+    find_written_variables, hoist_and_structure_stage, inject_at_main_exit, inject_at_main_start,
+    rewrite_legacy_identifiers, safe_ident, tokenize, GlslType, ParsedStage, ShaderStage, TokKind, VarDeclInfo,
+};
+
+/// Prefix of the fragment stage's copy of a uniform the vertex stage declares with another type.
+pub const FRAGMENT_COPY_PREFIX: &str = "_wpe_fu_";
 
 /// Input to the Wallpaper Engine shader transpiler.
 pub struct ShaderInput<'a> {
@@ -28,9 +33,8 @@ pub struct ShaderInput<'a> {
 pub struct TranspiledShader {
     pub vertex_glsl: String,
     pub fragment_glsl: String,
-    /// Material alias -> uniform metadata (GLSL uniform name, type, default value).
-    #[serde(with = "crate::metadata::serde_ahash_map")]
-    pub uniforms: AHashMap<String, UniformMeta>,
+    /// Annotated uniforms. Several can share one material name.
+    pub uniforms: Vec<UniformMeta>,
     /// Texture slot (0..=8) -> combo macro name triggered when bound.
     pub texture_combos: Vec<(usize, String)>,
     /// Static dependency analysis for Static Layer Caching & downsampling heuristics.
@@ -39,208 +43,27 @@ pub struct TranspiledShader {
     pub cache_key: [u8; 32],
 }
 
-const PREAMBLE_MACRO_NAMES: &[&str] = &[
-    "GLSL",
-    "HIGHPRECISION",
-    "CAST2",
-    "CAST3",
-    "CAST4",
-    "CAST3X3",
-    "CASTF",
-    "CASTU",
-    "CASTI",
-    "mul",
-    "frac",
-    "lerp",
-    "atan2",
-    "ddx",
-    "ddy",
-    "fmod",
-    "rsqrt",
-    "rcp",
-    "sampler2DComparison",
-    "sampler2DBackBuffer",
-    "DECLARE_SAMPLER2D_PARAMETER",
-    "PASS_SAMPLER2D_PARAMETER",
-    "FORMAT_RGBA8888",
-    "FORMAT_RGB888",
-    "FORMAT_RGB565",
-    "FORMAT_ETC1_RGB8",
-    "FORMAT_DXT5",
-    "FORMAT_ETC2_RGBA8",
-    "FORMAT_DXT3",
-    "FORMAT_DXT1",
-    "FORMAT_RG88",
-    "FORMAT_R8",
-    "FORMAT_RG1616F",
-    "FORMAT_R16F",
-    "FORMAT_BC7",
-];
-
-fn preamble_macro_set() -> AHashSet<String> {
-    PREAMBLE_MACRO_NAMES
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect()
-}
-
-fn build_preamble(
-    stage: ShaderStage,
-    macros: &AHashMap<String, String>,
-    emit_frag_color: bool,
-    enable_viewport_layer: bool,
-) -> String {
-    let mut s = String::with_capacity(2048);
-    s.push_str("#version 450 core\n");
-    if stage == ShaderStage::Vertex && enable_viewport_layer {
+fn build_preamble(stage: &ParsedStage, kind: ShaderStage) -> String {
+    let mut s = String::from("#version 450 core\n");
+    if kind == ShaderStage::Vertex && stage.uses_viewport_index {
         s.push_str("#extension GL_ARB_shader_viewport_layer_array : enable\n");
     }
-    s.push_str("#define GLSL 1\n");
-    s.push_str("#define HIGHPRECISION 1\n");
-    s.push_str("#define CAST2(x) (vec2(x))\n");
-    s.push_str("#define CAST3(x) (vec3(x))\n");
-    s.push_str("#define CAST4(x) (vec4(x))\n");
-    s.push_str("#define CAST3X3(x) (mat3(x))\n");
-    s.push_str("#define CASTF(x) (float(x))\n");
-    s.push_str("#define CASTU(x) (uint(x))\n");
-    s.push_str("#define CASTI(x) (int(x))\n");
-    s.push_str("#define mul(a, b) ((b) * (a))\n");
-    s.push_str("#define frac fract\n");
-    s.push_str("#define lerp mix\n");
-    s.push_str("#define atan2 atan\n");
-    s.push_str("#define ddx dFdx\n");
-    s.push_str("#define ddy dFdy\n");
-    s.push_str("#define fmod(a, b) ((a) - (b) * trunc((a) / (b)))\n");
-    s.push_str("#define rsqrt inversesqrt\n");
-    s.push_str("#define rcp(x) (1.0 / (x))\n");
-    s.push_str("#define sampler2DComparison sampler2DShadow\n");
-    s.push_str("#define sampler2DBackBuffer sampler2D\n");
-    s.push_str("#define DECLARE_SAMPLER2D_PARAMETER(s) sampler2D s\n");
-    s.push_str("#define PASS_SAMPLER2D_PARAMETER(s) s\n");
-    s.push_str("#define FORMAT_RGBA8888 0\n");
-    s.push_str("#define FORMAT_RGB888 1\n");
-    s.push_str("#define FORMAT_RGB565 2\n");
-    s.push_str("#define FORMAT_ETC1_RGB8 3\n");
-    s.push_str("#define FORMAT_DXT5 4\n");
-    s.push_str("#define FORMAT_ETC2_RGBA8 5\n");
-    s.push_str("#define FORMAT_DXT3 6\n");
-    s.push_str("#define FORMAT_DXT1 7\n");
-    s.push_str("#define FORMAT_RG88 8\n");
-    s.push_str("#define FORMAT_R8 9\n");
-    s.push_str("#define FORMAT_RG1616F 10\n");
-    s.push_str("#define FORMAT_R16F 11\n");
-    s.push_str("#define FORMAT_BC7 12\n");
-
-    // Emit active combo & TEXnFORMAT macros so shader code referencing them as numeric constants
-    // (e.g. `g_Bones[BONECOUNT]`, `int mode = MODE;`, `ConvertTextureFormat(TEX0FORMAT, ...)`) works!
-    let preamble_set = preamble_macro_set();
-    let mut extra_macros: Vec<(&String, &String)> = macros
-        .iter()
-        .filter(|(k, _)| {
-            !preamble_set.contains(k.as_str())
-                && k.as_str() != "__VERSION__"
-                && k.as_str() != "GL_core_profile"
-        })
-        .collect();
-    extra_macros.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    for (k, v) in extra_macros {
-        if is_valid_macro_ident(k) {
-            if v.is_empty() {
-                s.push_str(&format!("#define {k}\n"));
-            } else {
-                s.push_str(&format!("#define {k} {v}\n"));
-            }
-        }
+    if kind == ShaderStage::Fragment && (stage.uses_frag_color || !stage.has_custom_frag_out) {
+        s.push_str("layout(location = 0) out vec4 _wpe_fragColor;\n");
     }
-
-    // Helper functions (overloaded for HLSL compatibility)
-    s.push_str(
-        r#"
-float saturate(float x) { return clamp(x, 0.0, 1.0); }
-vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
-vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
-vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
-
-float log10(float x) { return log(x) * 0.4342944819032518; }
-vec2 log10(vec2 x) { return log(x) * 0.4342944819032518; }
-vec3 log10(vec3 x) { return log(x) * 0.4342944819032518; }
-vec4 log10(vec4 x) { return log(x) * 0.4342944819032518; }
-
-vec4 texSample2D(sampler2D s, vec2 uv) { return texture(s, uv); }
-vec4 texSample2D(sampler2D s, vec3 uv) { return texture(s, uv.xy); }
-vec4 texSample2D(sampler2D s, vec4 uv) { return texture(s, uv.xy); }
-vec4 texSample2DLod(sampler2D s, vec2 uv, float lod) { return textureLod(s, uv, lod); }
-vec4 texSample2DLod(sampler2D s, vec3 uv, float lod) { return textureLod(s, uv.xy, lod); }
-vec4 texSample2DLod(sampler2D s, vec4 uv, float lod) { return textureLod(s, uv.xy, lod); }
-vec4 texSample3D(sampler3D s, vec3 uvw) { return texture(s, uvw); }
-vec4 texSample2DCompare(sampler2DShadow s, vec2 uv, float cmp) { return vec4(texture(s, vec3(uv, cmp))); }
-vec4 texSample2DBackBuffer(sampler2D s, vec2 uv, vec2 res) { return texture(s, uv); }
-vec4 texLoad2D(sampler2D s, vec2 uv, vec2 res) { return texelFetch(s, ivec2(uv * res), 0); }
-
-float pow(float x, int y) { return pow(x, float(y)); }
-float pow(int x, float y) { return pow(float(x), y); }
-float pow(int x, int y) { return pow(float(x), float(y)); }
-vec2 pow(vec2 x, float y) { return pow(x, vec2(y)); }
-vec3 pow(vec3 x, float y) { return pow(x, vec3(y)); }
-vec4 pow(vec4 x, float y) { return pow(x, vec4(y)); }
-vec2 pow(vec2 x, int y) { return pow(x, vec2(float(y))); }
-vec3 pow(vec3 x, int y) { return pow(x, vec3(float(y))); }
-vec4 pow(vec4 x, int y) { return pow(x, vec4(float(y))); }
-vec2 pow(float x, vec2 y) { return pow(vec2(x), y); }
-vec3 pow(float x, vec3 y) { return pow(vec3(x), y); }
-vec4 pow(float x, vec4 y) { return pow(vec4(x), y); }
-
-float max(int a, float b) { return max(float(a), b); }
-float max(float a, int b) { return max(a, float(b)); }
-vec2 max(float a, vec2 b) { return max(vec2(a), b); }
-vec3 max(float a, vec3 b) { return max(vec3(a), b); }
-vec4 max(float a, vec4 b) { return max(vec4(a), b); }
-vec2 max(int a, vec2 b) { return max(vec2(float(a)), b); }
-vec3 max(int a, vec3 b) { return max(vec3(float(a)), b); }
-vec4 max(int a, vec4 b) { return max(vec4(float(a)), b); }
-vec2 max(vec2 a, int b) { return max(a, float(b)); }
-vec3 max(vec3 a, int b) { return max(a, float(b)); }
-vec4 max(vec4 a, int b) { return max(a, float(b)); }
-
-float min(int a, float b) { return min(float(a), b); }
-float min(float a, int b) { return min(a, float(b)); }
-vec2 min(float a, vec2 b) { return min(vec2(a), b); }
-vec3 min(float a, vec3 b) { return min(vec3(a), b); }
-vec4 min(float a, vec4 b) { return min(vec4(a), b); }
-vec2 min(int a, vec2 b) { return min(vec2(float(a)), b); }
-vec3 min(int a, vec3 b) { return min(vec3(float(a)), b); }
-vec4 min(int a, vec4 b) { return min(vec4(float(a)), b); }
-vec2 min(vec2 a, int b) { return min(a, float(b)); }
-vec3 min(vec3 a, int b) { return min(a, float(b)); }
-vec4 min(vec4 a, int b) { return min(a, float(b)); }
-"#,
-    );
-
-    if stage == ShaderStage::Fragment {
-        s.push_str(
-            r#"
-void clip(float x) { if (x < 0.0) discard; }
-void clip(vec2 x) { if (any(lessThan(x, vec2(0.0)))) discard; }
-void clip(vec3 x) { if (any(lessThan(x, vec3(0.0)))) discard; }
-void clip(vec4 x) { if (any(lessThan(x, vec4(0.0)))) discard; }
-"#,
-        );
-        if emit_frag_color {
-            s.push_str("layout(location = 0) out vec4 _wpe_fragColor;\n");
-            s.push_str("#define gl_FragColor _wpe_fragColor\n");
-        }
-    }
-
     s
 }
 
-fn is_valid_macro_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+/// Cache key over everything the output depends on. Two wallpapers can ship different versions of
+/// a header the same shader includes, so the headers are part of it.
+fn input_key(input: &ShaderInput<'_>, resolver: Option<&AssetResolver>) -> [u8; 32] {
+    compute_cache_key(
+        input.shader_name,
+        input.combos,
+        &input.tex_formats,
+        &expand_includes_for_metadata(input.vertex_src, resolver),
+        &expand_includes_for_metadata(input.fragment_src, resolver),
+    )
 }
 
 /// Transpile a Wallpaper Engine shader pair with disk caching.
@@ -249,13 +72,7 @@ pub fn transpile_cached(
     resolver: Option<&AssetResolver>,
     cache: &ShaderDiskCache,
 ) -> Result<TranspiledShader> {
-    let key = compute_cache_key(
-        input.shader_name,
-        input.combos,
-        &input.tex_formats,
-        input.vertex_src,
-        input.fragment_src,
-    );
+    let key = input_key(input, resolver);
     if let Some(cached) = cache.get(&key) {
         return Ok(cached);
     }
@@ -269,37 +86,27 @@ pub fn transpile(
     input: &ShaderInput<'_>,
     resolver: Option<&AssetResolver>,
 ) -> Result<TranspiledShader> {
-    let cache_key = compute_cache_key(
-        input.shader_name,
-        input.combos,
-        &input.tex_formats,
-        input.vertex_src,
-        input.fragment_src,
-    );
+    let cache_key = input_key(input, resolver);
 
     // 1. Extract metadata from raw sources + included headers
     let meta = extract_pair_metadata(input.vertex_src, input.fragment_src, resolver);
 
     // 2. Build macro table (WE constants + TEXnFORMAT + combo defaults + explicit combos)
     let macros = build_macro_table(&meta, input.combos, &input.tex_formats);
-    let mut preamble_defined = preamble_macro_set();
-    for k in macros.keys() {
-        preamble_defined.insert(k.clone());
-    }
+    let combos: AHashSet<String> = meta
+        .combo_defs
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(meta.texture_combos.iter().map(|(_, c)| c.clone()))
+        .collect();
 
     // 3. Preprocess both stages (include expansion + #if evaluation + directive sanitization)
-    let vert_pp = preprocess_stage(input.vertex_src, resolver, &macros, &preamble_defined);
-    let frag_pp = preprocess_stage(input.fragment_src, resolver, &macros, &preamble_defined);
+    let vert_pp = preprocess_stage(input.vertex_src, resolver, &macros, &combos);
+    let frag_pp = preprocess_stage(input.fragment_src, resolver, &macros, &combos);
 
-    // 4. Strip comments/precision + rewrite legacy GLSL identifiers
-    let vert_clean = rewrite_legacy_identifiers(
-        &strip_comments_and_precision(&vert_pp.source),
-        ShaderStage::Vertex,
-    );
-    let frag_clean = rewrite_legacy_identifiers(
-        &strip_comments_and_precision(&frag_pp.source),
-        ShaderStage::Fragment,
-    );
+    // 4. Rename reserved words and legacy built-ins
+    let vert_clean = rewrite_legacy_identifiers(&vert_pp.source, ShaderStage::Vertex);
+    let frag_clean = rewrite_legacy_identifiers(&frag_pp.source, ShaderStage::Fragment);
 
     // 5. Structural hoisting (uniforms, ins/outs, non-constant global initializers)
     let mut vert_stage = hoist_and_structure_stage(&vert_clean, ShaderStage::Vertex);
@@ -310,42 +117,36 @@ pub fn transpile(
     reconcile_stage_uniforms(&mut vert_stage, &mut frag_stage);
 
     // 6. Reconcile Vert↔Frag varying interfaces + shadow writable fragment `in`s
+    adopt_undeclared_varyings(&vert_stage, &mut frag_stage);
     let (vert_decls, frag_decls, vert_exit_stmts) =
         reconcile_varyings(&mut vert_stage, &mut frag_stage);
 
-    // 7. Build global type maps for the type-coercion pass
-    let vert_globals = build_stage_type_map(&vert_stage, &vert_pp.defines_used);
-    let frag_globals = build_stage_type_map(&frag_stage, &frag_pp.defines_used);
+    // 7. Statements around main for shadowed inputs, non-const global inits and widened outs
+    let vert_body = inject_at_main_start(&vert_stage.body, &vert_stage.main_init_stmts);
+    let vert_body = inject_at_main_exit(&vert_body, &vert_exit_stmts);
+    let frag_body = inject_at_main_start(&frag_stage.body, &frag_stage.main_init_stmts);
 
-    // 8. Inject main start/exit statements (for shadowed inputs, non-const global inits, widened outs)
-    let mut vert_body = inject_at_main_start(&vert_stage.body, &vert_stage.main_init_stmts);
-    vert_body = inject_at_main_exit(&vert_body, &vert_exit_stmts);
-    let mut frag_body = inject_at_main_start(&frag_stage.body, &frag_stage.main_init_stmts);
+    // 8. Typed HLSL -> GLSL pass
+    let vert_body = hlsl::translate(&vert_body, &build_stage_type_map(&vert_stage));
+    let frag_body = hlsl::translate(&frag_body, &build_stage_type_map(&frag_stage));
 
-    // 9. Type-aware HLSL->GLSL coercion pass
-    vert_body = fix_hlsl_type_mismatches(&vert_body, &vert_globals);
-    frag_body = fix_hlsl_type_mismatches(&frag_body, &frag_globals);
+    // 9. Assemble final GLSL 450 core shaders
+    let vertex_glsl = assemble_stage(ShaderStage::Vertex, &vert_stage, &vert_decls, &vert_body);
+    let fragment_glsl = assemble_stage(ShaderStage::Fragment, &frag_stage, &frag_decls, &frag_body);
 
-    // 10. Assemble final GLSL 450 core shaders
-    let vert_preamble = build_preamble(
-        ShaderStage::Vertex,
-        &macros,
-        false,
-        vert_stage.uses_viewport_index,
-    );
-    let emit_frag_color = frag_stage.uses_frag_color || !frag_stage.has_custom_frag_out;
-    let frag_preamble = build_preamble(ShaderStage::Fragment, &macros, emit_frag_color, false);
-
-    let vertex_glsl = assemble_stage(&vert_preamble, &vert_stage, &vert_decls, &vert_body);
-    let fragment_glsl = assemble_stage(&frag_preamble, &frag_stage, &frag_decls, &frag_body);
-
-    // 11. Static dependency analysis for Static Layer Caching
+    // 10. Static dependency analysis for Static Layer Caching
     let deps = analyze_shader(input.shader_name, &vertex_glsl, &fragment_glsl);
+
+    let mut uniforms: Vec<UniformMeta> = meta.uniform_by_var.into_values().collect();
+    uniforms.sort_unstable_by(|a, b| a.uniform_name.cmp(&b.uniform_name));
+    for u in &mut uniforms {
+        u.uniform_name = safe_ident(&u.uniform_name);
+    }
 
     Ok(TranspiledShader {
         vertex_glsl,
         fragment_glsl,
-        uniforms: meta.uniforms,
+        uniforms,
         texture_combos: meta.texture_combos,
         deps,
         cache_key,
@@ -353,18 +154,15 @@ pub fn transpile(
 }
 
 fn assemble_stage(
-    preamble: &str,
+    kind: ShaderStage,
     stage: &ParsedStage,
     interface_decls: &str,
     body: &str,
 ) -> String {
-    let mut out = String::with_capacity(
-        preamble.len() + interface_decls.len() + body.len() + 512,
-    );
-    out.push_str(preamble);
-    out.push('\n');
+    let mut out = build_preamble(stage, kind);
+    out.reserve(interface_decls.len() + body.len() + 1024);
 
-    // Stage-local #define / #undef / #extension directives (kept above uniforms so array sizes & aliases work)
+    // `#extension` lines, the only directives left after preprocessing
     for dir in &stage.directives {
         out.push_str(dir);
         out.push('\n');
@@ -390,52 +188,24 @@ fn assemble_stage(
         out.push('\n');
     }
 
+    out.push_str(&hlsl::helpers(body));
     out.push_str(body);
     out
 }
 
-fn build_stage_type_map(
-    stage: &ParsedStage,
-    defines: &AHashMap<String, String>,
-) -> AHashMap<String, VarType> {
-    let mut map = AHashMap::new();
-    // Register simple numeric #define constants so `INVERT ? a : b` and `if (MODE)` get typed properly.
-    for (k, v) in defines {
-        let vt = v.trim();
-        if vt.parse::<i64>().is_ok() {
-            map.insert(k.clone(), VarType::scalar(GlslType::Int));
-        } else if vt.parse::<f64>().is_ok() {
-            map.insert(k.clone(), VarType::scalar(GlslType::Float));
-        }
-    }
-    for u in &stage.uniforms {
-        map.insert(
-            u.name.clone(),
-            VarType {
-                ty: GlslType::from_name(&u.glsl_type),
-                is_array: !u.array_suffix.is_empty(),
-            },
-        );
-    }
-    for v in &stage.inputs {
-        map.insert(
-            v.name.clone(),
-            VarType {
-                ty: GlslType::from_name(&v.glsl_type),
-                is_array: !v.array_suffix.is_empty(),
-            },
-        );
-    }
-    for v in &stage.outputs {
-        map.insert(
-            v.name.clone(),
-            VarType {
-                ty: GlslType::from_name(&v.glsl_type),
-                is_array: !v.array_suffix.is_empty(),
-            },
-        );
-    }
-    map
+fn build_stage_type_map(stage: &ParsedStage) -> AHashMap<String, Ty> {
+    stage
+        .uniforms
+        .iter()
+        .chain(&stage.inputs)
+        .chain(&stage.outputs)
+        .chain(&stage.shadows)
+        .map(|v| {
+            let ty = Ty::from_name(&v.glsl_type).unwrap_or(Ty::Unknown);
+            let ty = if v.array_suffix.is_empty() { ty } else { Ty::Array(Box::new(ty)) };
+            (v.name.clone(), ty)
+        })
+        .collect()
 }
 
 fn format_interp(interp: &Option<String>) -> String {
@@ -524,8 +294,16 @@ fn reconcile_varyings(
     let mut frag_decls = String::new();
     let mut vert_exit_stmts: Vec<String> = Vec::new();
 
-    // 1. Vertex inputs (`attribute` -> `in`)
+    // 1. Vertex inputs (`attribute` -> `in`), copied when the shader modifies them
+    let vert_in_names: AHashSet<String> = vert.inputs.iter().map(|v| v.name.clone()).collect();
+    let written_vert_ins = find_written_variables(&vert.body, &vert_in_names);
+    let mut copies = Vec::new();
     for inp in &vert.inputs {
+        if written_vert_ins.contains(&inp.name) {
+            // The renderer binds attributes by name, so the input keeps its name.
+            copies.push((inp.name.clone(), format!("_wpe_in_{}", inp.name)));
+            vert_decls.push_str(&format!("{} _wpe_in_{};\n", inp.glsl_type, inp.name));
+        }
         vert_decls.push_str(&format!(
             "{}in {} {}{};\n",
             format_interp(&inp.interpolation),
@@ -533,6 +311,21 @@ fn reconcile_varyings(
             inp.name,
             inp.array_suffix
         ));
+    }
+
+    for (name, copy) in &copies {
+        vert.body = replace_ident_whole_word(&vert.body, name, copy);
+        for stmt in &mut vert.main_init_stmts {
+            *stmt = replace_ident_whole_word(stmt, name, copy);
+        }
+    }
+    for (name, copy) in copies {
+        vert.main_init_stmts.insert(0, format!("{copy} = {name};"));
+        let ty = vert.inputs.iter().find(|v| v.name == name).cloned();
+        if let Some(mut v) = ty {
+            v.name = copy;
+            vert.shadows.push(v);
+        }
     }
 
     // 2. Fragment outputs (custom `out` if any)
@@ -719,6 +512,22 @@ fn replace_ident_whole_word(src: &str, old: &str, new: &str) -> String {
     out
 }
 
+/// WE hands the fragment stage every vertex output, so a fragment shader can read a varying it
+/// never declared.
+fn adopt_undeclared_varyings(vert: &ParsedStage, frag: &mut ParsedStage) {
+    let used: AHashSet<String> = tokenize(&frag.body)
+        .into_iter()
+        .filter(|t| t.kind == TokKind::Ident)
+        .map(|t| t.text)
+        .collect();
+    for out in &vert.outputs {
+        let declared = frag.inputs.iter().any(|v| v.name == out.name);
+        if !declared && out.name.starts_with("v_") && used.contains(&out.name) {
+            frag.inputs.push(out.clone());
+        }
+    }
+}
+
 /// If vertex and fragment stages declare the same uniform name with different GLSL types
 /// (legal in DirectX/HLSL, illegal in OpenGL GLSL linking), rename the fragment copy so
 /// linking succeeds cleanly.
@@ -731,7 +540,7 @@ fn reconcile_stage_uniforms(vert: &mut ParsedStage, frag: &mut ParsedStage) {
         if let Some((vt, va)) = vert_types.get(&fu.name) {
             if vt != &fu.glsl_type || va != &fu.array_suffix {
                 let old_name = fu.name.clone();
-                let new_name = format!("_wpe_f_{old_name}");
+                let new_name = format!("{FRAGMENT_COPY_PREFIX}{old_name}");
                 frag.body = replace_ident_whole_word(&frag.body, &old_name, &new_name);
                 for dir in &mut frag.directives {
                     *dir = replace_ident_whole_word(dir, &old_name, &new_name);

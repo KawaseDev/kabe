@@ -48,6 +48,7 @@ use crate::dmabuf::{
     BufferTag, DRM_FORMAT_MOD_INVALID, ShmBufferRing, apply_viewport, compute_viewport_transform,
     create_dmabuf_wl_buffer,
 };
+use crate::wake::Waker;
 
 const MAX_INFLIGHT_DMABUF_PER_SURFACE: usize = 8;
 
@@ -1298,97 +1299,77 @@ impl WaylandApp {
         Ok(())
     }
 
-    /// Poll the Wayland connection fd until either an incoming Wayland event is dispatched
-    /// or `deadline` is reached (zero busy-spin, <0.1% idle CPU).
-    pub fn wait_until(&mut self, deadline: Instant) -> Result<()> {
+    /// Sleep until `deadline` (forever when `None`), `waker` fires or, with `listen`, a Wayland
+    /// event arrives. Without `listen` events stay queued for the next [`Self::dispatch_pending`],
+    /// which saves the wakeups for frame callbacks nobody is waiting for.
+    pub fn wait(&mut self, deadline: Option<Instant>, listen: bool, waker: &Waker) -> Result<()> {
         self.flush_nonblocking()?;
 
-        // First drain any already-queued events.
-        let dispatched = self
-            .event_queue
-            .dispatch_pending(&mut self.state)
-            .context("dispatch queued Wayland events")?;
-        if dispatched > 0 {
-            self.sync_outputs_cache();
-            return Ok(());
-        }
-
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                self.sync_outputs_cache();
-                return Ok(());
-            }
-
+        // EGL reads the same socket and can have queued events for us already
+        let guard = if listen {
             let Some(guard) = self.event_queue.prepare_read() else {
-                self.event_queue
-                    .dispatch_pending(&mut self.state)
-                    .context("dispatch Wayland events")?;
-                self.sync_outputs_cache();
                 return Ok(());
             };
+            Some(guard)
+        } else {
+            None
+        };
 
-            let remaining = deadline.saturating_duration_since(now);
-            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
-            // Ensure sub-millisecond positive remainder still sleeps at least 1ms instead of spinning.
-            let timeout_ms = if timeout_ms == 0 && !remaining.is_zero() {
-                1
-            } else {
-                timeout_ms
-            };
-
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
+        let mut fds = [
+            libc::pollfd { fd: waker.fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: guard.as_ref().map_or(-1, |g| g.connection_fd().as_raw_fd()),
                 events: libc::POLLIN,
                 revents: 0,
+            },
+        ];
+        let timeout = deadline.map(|d| {
+            let left = d.saturating_duration_since(Instant::now());
+            libc::timespec {
+                tv_sec: left.as_secs() as libc::time_t,
+                tv_nsec: left.subsec_nanos() as libc::c_long,
+            }
+        });
+        let timeout_ptr = timeout.as_ref().map_or(std::ptr::null(), |t| t as *const _);
+        let rc = unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ptr, std::ptr::null()) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            return if err.kind() == ErrorKind::Interrupted {
+                Ok(())
+            } else {
+                Err(err).context("poll Wayland fd")
             };
+        }
+        if fds[0].revents != 0 {
+            waker.clear();
+        }
 
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if rc < 0 {
-                drop(guard);
-                let err = std::io::Error::last_os_error();
-                if err.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err).context("poll Wayland fd");
-            }
-
-            if rc == 0 {
-                drop(guard);
-                self.sync_outputs_cache();
-                return Ok(());
-            }
-
-            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
-                && (pfd.revents & libc::POLLIN) == 0
-            {
-                drop(guard);
-                bail!("Wayland display connection closed by compositor");
-            }
-
-            match guard.read() {
-                Ok(_) => {}
-                Err(WaylandError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => {
-                    continue;
-                }
-                Err(err) => return Err(err).context("read Wayland events"),
-            }
-
-            self.event_queue
-                .dispatch_pending(&mut self.state)
-                .context("dispatch Wayland events after poll")?;
-            self.sync_outputs_cache();
+        let Some(guard) = guard.filter(|_| fds[1].revents != 0) else {
             return Ok(());
+        };
+        if fds[1].revents & libc::POLLIN == 0 {
+            bail!("Wayland display connection closed by compositor");
+        }
+        match guard.read() {
+            Ok(_) => Ok(()),
+            Err(WaylandError::Io(ref e)) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+            Err(err) => Err(err).context("read Wayland events"),
         }
     }
 
-    /// Sleep until `deadline`, continuously dispatching any Wayland events that arrive
-    /// in the meantime (zero busy-spin).
-    pub fn sleep_until(&mut self, deadline: Instant) -> Result<()> {
-        while Instant::now() < deadline {
-            self.wait_until(deadline)?;
-        }
-        Ok(())
+    /// When a detached output whose `wl_output` is still there may be attached again.
+    pub fn reattach_at(&self) -> Option<Instant> {
+        let waiting = self.state.surfaces.iter().filter(|s| !s.attached);
+        waiting
+            .filter(|s| self.state.find_live_output_for_name(&s.name).is_some())
+            .filter_map(|s| s.last_closed_global)
+            .map(|(_, closed_at)| closed_at + REATTACH_SAME_GLOBAL_BACKOFF)
+            .min()
+    }
+
+    /// True when the compositor reports the power state of its outputs itself.
+    pub fn has_output_power(&self) -> bool {
+        self.state.output_power_mgr.is_some()
     }
 
     fn flush_nonblocking(&self) -> Result<()> {

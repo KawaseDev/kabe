@@ -16,12 +16,14 @@ pub const SCRIPT_HOOKS: &[&str] = &[
     "init",
     "update",
     "applyUserProperties",
+    "applyGeneralSettings",
     "cursorDown",
     "cursorUp",
     "cursorMove",
     "cursorEnter",
     "cursorLeave",
     "cursorClick",
+    "mediaStatusChanged",
     "mediaPlaybackChanged",
     "mediaThumbnailChanged",
     "mediaPropertiesChanged",
@@ -33,7 +35,7 @@ pub const SCRIPT_HOOKS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct TransformedScript {
     /// Evaluable JS expression of the form:
-    /// `(function(thisScene, thisLayer, thisObject, shared, engine, input, localStorage) { ...; return { ... }; })`
+    /// `(function(thisScene, shared, engine, input, localStorage) { ...; return { ... }; })`
     pub factory_source: String,
     /// True if the source appears to define an `update` function.
     pub has_update_hint: bool,
@@ -50,7 +52,7 @@ pub fn transform_script(raw_source: &str) -> TransformedScript {
 
     let mut out = String::with_capacity(rewritten.len() + 768);
     out.push_str(
-        "(function(thisScene, thisLayer, thisObject, shared, engine, input, localStorage) {\n",
+        "(function(thisScene, shared, engine, input, localStorage) {\n",
     );
     out.push_str(&rewritten);
     out.push_str("\n;\nreturn {\n");

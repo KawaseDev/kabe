@@ -6,20 +6,24 @@ pub mod tex;
 
 pub use material::{EffectBind, EffectData, EffectFbo, EffectPass, MaterialData, MaterialPass, ModelData};
 pub use mdl::{
-    Bone, BoneTrs, ClipMode, MdlFile, PuppetAttachment, PuppetClip, PuppetVertex,
-    VFLAG_BLEND_INDICES, VFLAG_BLEND_WEIGHTS, VFLAG_NORMAL, VFLAG_POS, VFLAG_TANGENT, VFLAG_UV,
+    Bone, BoneTrs, ClipMode, MdlFile, MdlSubmesh, PuppetAttachment, PuppetClip, PuppetClipMask,
+    PuppetPart, PuppetVertex,
+    VFLAG_BLEND_INDICES, VFLAG_BLEND_WEIGHTS, VFLAG_NORMAL, VFLAG_POS, VFLAG_POS_VEC4,
+    VFLAG_TANGENT, VFLAG_TEXCOORD_VEC4, VFLAG_UV,
 };
 pub use particle::{
-    BoxRandomEmitter, ParticleChild, ParticleControlPoint, ParticleDef, ParticleEmitter,
-    ParticleInitializer, ParticleOperator, ParticleRenderer, SphereRandomEmitter,
+    AudioResponse, Change, ChildKind, CollisionBehavior, InheritValue, OperatorBlend, OperatorKind,
+    Oscillation, ParticleChild, ParticleControlPoint, ParticleDef, ParticleEmitter,
+    ParticleInitializer, ParticleOperator, ParticleRenderer, PeriodicEmission, RemapInput,
+    RemapOperation, RemapOutput, RemapTransform, RemapValue, SpriteOrientation,
 };
 pub use scene::{
-    AnimationLayer, DynamicVal, FromWeValue, ImageObject, ObjectEffect, ObjectEffectPassOverride,
-    ObjectKind, OrthogonalProjection, ParticleInstanceOverride, ParticleObject, SceneCamera,
-    SceneData, SceneGeneral, SceneObject, ScriptBinding, ShaderValue, SoundObject, TextObject,
-    TimelineAnim, TimelineKeyframe, UserBinding,
+    AnimationLayer, BezierHandle, DynamicVal, FromWeValue, ImageObject, LightObject, ObjectEffect,
+    ObjectEffectPassOverride, ObjectKind, OrthogonalProjection, ParticleInstanceOverride,
+    ParticleObject, SceneCamera, SceneData, SceneGeneral, SceneObject, ScriptBinding, ShaderValue,
+    SoundObject, TextObject, TimelineAnim, TimelineKeyframe, UserBinding, parse_scene_object,
 };
-pub use tex::{SpriteFrame, TexFile, TexFlags, TexFormat, TexMipmap, TexPayload};
+pub use tex::{SpriteFrame, TexFile, TexFlags, TexFormat, TexLayout, TexMipmap, TexPayload};
 
 #[cfg(test)]
 mod tests {
@@ -232,6 +236,86 @@ mod tests {
             v_sv.resolve_at(&props, 0.5),
             ShaderValue::Vec2(glam::Vec2::new(0.5, 1.0))
         );
+
+        // Cubic Bezier tangent handles + wraploop
+        let v_bezier = DynamicVal::<f32>::parse_json(
+            Some(&serde_json::json!({
+                "value": 0.0,
+                "animation": {
+                    "c0": [
+                        { "frame": 0, "value": 0.0, "front": { "enabled": true, "x": 10.0, "y": 8.0 } },
+                        { "frame": 30, "value": 10.0, "back": { "enabled": true, "x": -10.0, "y": 0.0 } }
+                    ],
+                    "options": { "fps": 30, "length": 60, "mode": "loop", "wraploop": true }
+                }
+            })),
+            0.0,
+        );
+        let anim = v_bezier.animation.as_ref().unwrap();
+        assert!(anim.wrap_loop);
+        let b_mid = v_bezier.resolve_at(&props, 0.5);
+        assert!(b_mid > 5.0 && b_mid < 10.0, "expected ease-out Bezier > 5.0, got {b_mid}");
+        let b_wrap = v_bezier.resolve_at(&props, 1.5); // frame 45 wraps 30 -> 60 back to 0
+        assert!((b_wrap - 5.0).abs() < 1e-3, "expected wraploop midpoint 5.0, got {b_wrap}");
+    }
+
+    #[test]
+    fn test_scene_extended_fields() {
+        let scene_json = r#"{
+            // JSONC comment
+            "general": {
+                "orthogonalprojection": null,
+            },
+            "objects": [
+                {
+                    "id": 1,
+                    "name": "QuadLayer",
+                    "shape": "quad",
+                    "sprite": true,
+                    "camerarelative": true,
+                },
+                {
+                    "id": 2,
+                    "name": "SunLight",
+                    "light": "point",
+                    "color": "1 0.8 0.5",
+                    "intensity": 2.5,
+                    "radius": 250,
+                    "castshadow": true,
+                    "origin": "10 20 30",
+                    "angles": "0 1 0",
+                },
+                {
+                    "id": 3,
+                    "name": "TitleText",
+                    "text": "Hello",
+                    "limitrows": true,
+                    "maxrows": 2,
+                    "limituseellipsis": true,
+                },
+            ],
+        }"#;
+        let scene = SceneData::parse_str(scene_json).expect("JSONC scene must parse");
+        assert!(scene.general.is_3d_perspective);
+        assert_eq!(scene.lights.len(), 1);
+        assert!(scene.lights[0].cast_shadow);
+        assert_eq!(scene.lights[0].light, "point");
+        match &scene.objects[0].kind {
+            ObjectKind::Image(img) => {
+                assert_eq!(img.shape.as_deref(), Some("quad"));
+                assert!(img.sprite);
+                assert!(img.camera_relative);
+            }
+            other => panic!("expected Image for quad/sprite, got {other:?}"),
+        }
+        match &scene.objects[2].kind {
+            ObjectKind::Text(txt) => {
+                assert!(txt.limit_rows);
+                assert_eq!(txt.max_rows, 2);
+                assert!(txt.limit_use_ellipsis);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
     }
 
     #[test]

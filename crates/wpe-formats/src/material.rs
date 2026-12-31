@@ -2,7 +2,7 @@ use ahash::AHashMap;
 use anyhow::{Context, Result};
 use glam::Vec2;
 use serde_json::Value;
-use wpe_core::{AssetResolver, strip_bom};
+use wpe_core::{AssetResolver, sanitize_jsonc};
 
 use crate::scene::{
     DynamicVal, FromWeValue, ShaderValue, parse_combos, parse_shader_constants,
@@ -33,7 +33,7 @@ impl ModelData {
     }
 
     pub fn parse_str(text: &str) -> Result<Self> {
-        let root: Value = serde_json::from_str(strip_bom(text))
+        let root: Value = serde_json::from_str(&sanitize_jsonc(text))
             .context("failed to parse model JSON")?;
         Self::from_json(&root)
     }
@@ -123,7 +123,7 @@ impl MaterialData {
     }
 
     pub fn parse_str(text: &str) -> Result<Self> {
-        let root: Value = serde_json::from_str(strip_bom(text))
+        let root: Value = serde_json::from_str(&sanitize_jsonc(text))
             .context("failed to parse material JSON")?;
         Self::from_json(&root)
     }
@@ -204,6 +204,9 @@ pub struct EffectFbo {
     pub height: Option<u32>,
     pub fit: Option<f32>,
     pub unique: bool,
+    /// `"uvs": "repeat"`: sampled with wrapping coordinates.
+    pub repeat: bool,
+    pub conditions: Conditions,
 }
 
 impl Default for EffectFbo {
@@ -216,6 +219,8 @@ impl Default for EffectFbo {
             height: None,
             fit: None,
             unique: false,
+            repeat: false,
+            conditions: Conditions::default(),
         }
     }
 }
@@ -225,6 +230,23 @@ impl Default for EffectFbo {
 pub struct EffectBind {
     pub name: String,
     pub index: usize,
+    pub conditions: Conditions,
+}
+
+/// `conditions: [{ "COMBO": value }]` on a pass, bind or fbo: it only exists while the combos of
+/// the effect have these values.
+#[derive(Debug, Clone, Default)]
+pub struct Conditions(Vec<(String, i32)>);
+
+impl Conditions {
+    fn parse(v: Option<&Value>) -> Self {
+        let list = v.and_then(|v| v.as_array()).into_iter().flatten();
+        Self(list.flat_map(|c| parse_combos(Some(c))).collect())
+    }
+
+    pub fn hold(&self, combos: &AHashMap<String, i32>) -> bool {
+        self.0.iter().all(|(k, v)| combos.get(k).copied().unwrap_or(0) == *v)
+    }
 }
 
 /// A single pass inside `effects/*/effect.json`.
@@ -235,6 +257,7 @@ pub struct EffectPass {
     pub command: Option<String>,
     pub source: Option<String>,
     pub target: Option<String>,
+    pub conditions: Conditions,
     pub compose: bool,
     pub combos: AHashMap<String, i32>,
     pub constantshadervalues: AHashMap<String, DynamicVal<ShaderValue>>,
@@ -260,7 +283,7 @@ impl EffectData {
     }
 
     pub fn parse_str(text: &str) -> Result<Self> {
-        let root: Value = serde_json::from_str(strip_bom(text))
+        let root: Value = serde_json::from_str(&sanitize_jsonc(text))
             .context("failed to parse effect.json")?;
         Self::from_json(&root)
     }
@@ -317,6 +340,8 @@ impl EffectData {
                         .get("unique")
                         .map(|v| bool::from_json_value(v, false))
                         .unwrap_or(false),
+                    repeat: fo.get("uvs").and_then(|v| v.as_str()) == Some("repeat"),
+                    conditions: Conditions::parse(fo.get("conditions")),
                 });
             }
         }
@@ -343,6 +368,7 @@ impl EffectData {
                             bind.push(EffectBind {
                                 name: bname,
                                 index: bindex,
+                                conditions: Conditions::parse(bo.get("conditions")),
                             });
                         }
                     }
@@ -369,6 +395,7 @@ impl EffectData {
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(|s| s.to_string()),
+                    conditions: Conditions::parse(po.get("conditions")),
                     compose: po
                         .get("compose")
                         .map(|v| bool::from_json_value(v, false))

@@ -7,12 +7,26 @@ use wpe_core::{
     parse_vec3, strip_bom,
 };
 use wpe_script::{
-    ScriptAnimLayerState, ScriptEffectState, ScriptEngine, ScriptLayerState, ScriptSceneState,
+    ScriptAnimLayerState, ScriptEffectState, ScriptEngine, ScriptLayerKind, ScriptLayerState, ScriptSceneState,
     ScriptTarget, ScriptTexAnimState, ScriptValue,
 };
 
 /// Build a `ScriptSceneState` and extract all scripts from a Wallpaper Engine `scene.json`
 /// and `project.json`.
+/// One frame with every audio band at `level`.
+fn frame_at(engine: &mut ScriptEngine, dt: f32, runtime: f32, cursor: Vec2, level: f32) {
+    engine.begin_frame(dt, runtime, cursor);
+    engine.run_scripts([
+        (&[level; 16], &[level; 16]),
+        (&[level; 32], &[level; 32]),
+        (&[level; 64], &[level; 64]),
+    ]);
+}
+
+fn frame(engine: &mut ScriptEngine, dt: f32, runtime: f32, cursor: Vec2) {
+    frame_at(engine, dt, runtime, cursor, 0.0);
+}
+
 fn load_workshop_scene(
     workshop_id: &str,
 ) -> Option<(
@@ -82,10 +96,18 @@ fn load_workshop_scene(
             layer.parent_index = id_to_idx.get(&parent_id).copied();
         }
 
+        layer.kind = if obj.get("text").is_some_and(|t| !t.is_null()) {
+            ScriptLayerKind::Text
+        } else if obj.get("particle").is_some_and(|t| !t.is_null()) {
+            ScriptLayerKind::Particle
+        } else {
+            ScriptLayerKind::Image
+        };
+        // the scene file does not say which textures are videos
+        layer.video = Some(Default::default());
         layer.visible = extract_bool_prop(obj.get("visible"), true);
         layer.alpha = extract_f32_prop(obj.get("alpha"), 1.0);
         layer.origin = extract_vec3_prop(obj.get("origin"), Vec3::ZERO);
-        layer.original_origin = layer.origin;
         layer.scale = extract_vec3_prop(obj.get("scale"), Vec3::ONE);
         layer.angles = extract_vec3_prop(obj.get("angles"), Vec3::ZERO);
         layer.size = extract_vec2_prop(obj.get("size"), Vec2::ZERO);
@@ -164,6 +186,7 @@ fn load_workshop_scene(
                         .unwrap_or("")
                         .to_string(),
                     visible: extract_bool_prop(eff.get("visible"), true),
+                    pass_count: 1,
                     uniforms: Default::default(),
                 };
                 collect_script(
@@ -372,8 +395,8 @@ fn core_runtime_features_and_error_isolation() {
     let mut state = ScriptSceneState::default();
     let mut layer = ScriptLayerState::default();
     layer.name = "Hero".to_string();
+    layer.kind = ScriptLayerKind::Image;
     layer.origin = Vec3::new(10.0, 20.0, 0.0);
-    layer.original_origin = layer.origin;
     layer.bone_names = vec!["root".into(), "head".into()];
     layer.bone_world_matrices = vec![
         Mat4::from_translation(Vec3::new(10.0, 20.0, 0.0)),
@@ -466,10 +489,8 @@ fn core_runtime_features_and_error_isolation() {
     assert_eq!(engine.eval_to_string("shared.headX").unwrap(), "150");
     assert_eq!(engine.eval_to_string("shared.headY").unwrap(), "300");
 
-    let left = [0.5f32; 16];
-    let right = [0.5f32; 16];
     for i in 0..12 {
-        engine.update_frame(0.02, i as f32 * 0.02, Vec2::ZERO, &left, &right);
+        frame_at(&mut engine, 0.02, i as f32 * 0.02, Vec2::ZERO, 0.5);
     }
 
     // Throwing script error counted only ONCE across 12 frames!
@@ -509,15 +530,10 @@ fn workshop_arona_3509578940() {
     engine.init_all();
     engine.apply_all_user_properties();
 
-    let zeros = [0.0f32; 16];
-    for frame in 0..5 {
-        engine.update_frame(
-            1.0 / 60.0,
-            frame as f32 / 60.0,
-            Vec2::new(960.0, 540.0),
-            &zeros,
-            &zeros,
-        );
+    for i in 0..5 {
+        frame(&mut engine, 1.0 / 60.0,
+            i as f32 / 60.0,
+            Vec2::new(960.0, 540.0));
     }
 
     let stats = engine.stats();
@@ -558,15 +574,10 @@ fn workshop_pixels_3122339805() {
     engine.init_all();
     engine.apply_all_user_properties();
 
-    let zeros = [0.0f32; 16];
-    for frame in 0..5 {
-        engine.update_frame(
-            1.0 / 60.0,
-            frame as f32 / 60.0,
-            Vec2::new(960.0, 540.0),
-            &zeros,
-            &zeros,
-        );
+    for i in 0..5 {
+        frame(&mut engine, 1.0 / 60.0,
+            i as f32 / 60.0,
+            Vec2::new(960.0, 540.0));
     }
 
     let stats = engine.stats();
@@ -610,15 +621,10 @@ fn workshop_elaina_3470764447() {
     engine.init_all();
     engine.apply_all_user_properties();
 
-    let zeros = [0.0f32; 16];
-    for frame in 0..5 {
-        engine.update_frame(
-            1.0 / 60.0,
-            frame as f32 / 60.0,
-            Vec2::new(960.0, 540.0),
-            &zeros,
-            &zeros,
-        );
+    for i in 0..5 {
+        frame(&mut engine, 1.0 / 60.0,
+            i as f32 / 60.0,
+            Vec2::new(960.0, 540.0));
     }
 
     let stats = engine.stats();
@@ -651,7 +657,6 @@ fn workshop_all_scripted_scenes_smoke() {
     let mut total_update_err = 0usize;
     let mut total_apply_err = 0usize;
 
-    let zeros = [0.0f32; 16];
 
     for wid in ids {
         let Some((state, scripts)) = load_workshop_scene(&wid) else {
@@ -669,14 +674,10 @@ fn workshop_all_scripted_scenes_smoke() {
         }
         engine.init_all();
         engine.apply_all_user_properties();
-        for frame in 0..5 {
-            engine.update_frame(
-                1.0 / 60.0,
-                frame as f32 / 60.0,
-                Vec2::new(960.0, 540.0),
-                &zeros,
-                &zeros,
-            );
+        for i in 0..5 {
+            frame(&mut engine, 1.0 / 60.0,
+                i as f32 / 60.0,
+                Vec2::new(960.0, 540.0));
         }
 
         let s = engine.stats();

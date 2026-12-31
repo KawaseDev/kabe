@@ -29,7 +29,9 @@ serde_json = "1.0"
 glam = { version = "0.29", features = ["bytemuck"] }
 bytemuck = { version = "1.21", features = ["derive"] }
 lz4_flex = "0.11"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tga", "tiff", "hdr"] }
+mocari = { version = "0.4", default-features = false }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "flac", "pcm"] }
 blake3 = "1.5"
 regex = "1.11"
 once_cell = "1.20"
@@ -44,7 +46,6 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 rquickjs = { version = "0.9", features = ["bindgen", "array-buffer", "classes", "macro"] }
 fastrand = "2.3"
-rusttype = "0.9"
 
 [profile.release]
 opt-level = 3

@@ -14,6 +14,7 @@ use rquickjs::{Array, Ctx, Function, Object, Value as JsValue};
 use serde_json::Value as JsonValue;
 use wpe_core::{UserPropValue, UserProperties, parse_vec2, parse_vec3, parse_vec4};
 
+use crate::timeline::ScriptTimeline;
 use crate::transform::transform_module;
 
 /// Typed value exchanged between Rust scene data and SceneScript JS.
@@ -71,6 +72,18 @@ impl ScriptValue {
                 }
             }
             JsonValue::Object(_) => Self::String(v.to_string()),
+        }
+    }
+
+    /// Present and free of NaN or infinity.
+    pub fn is_usable(&self) -> bool {
+        match self {
+            Self::Null => false,
+            Self::Float(f) => f.is_finite(),
+            Self::Vec2(v) => v.is_finite(),
+            Self::Vec3(v) => v.is_finite(),
+            Self::Vec4(v) => v.is_finite(),
+            _ => true,
         }
     }
 
@@ -199,6 +212,13 @@ pub enum ScriptTarget {
         layer_idx: usize,
         property: String,
     },
+    /// Any other scripted layer property, named as in scene.json (`maxwidth`, `volume`, `brightness`, ...).
+    LayerProp {
+        layer_idx: usize,
+        property: String,
+    },
+    /// Scripted property of the scene's `general` block.
+    SceneProp(String),
     Custom {
         layer_idx: Option<usize>,
         key: String,
@@ -221,8 +241,35 @@ impl ScriptTarget {
             | Self::AnimLayerVisible { layer_idx: i, .. }
             | Self::AnimLayerRate { layer_idx: i, .. }
             | Self::AnimLayerBlend { layer_idx: i, .. }
-            | Self::ParticleOverride { layer_idx: i, .. } => Some(*i),
+            | Self::ParticleOverride { layer_idx: i, .. }
+            | Self::LayerProp { layer_idx: i, .. } => Some(*i),
+            Self::SceneProp(_) => None,
             Self::Custom { layer_idx, .. } => *layer_idx,
+        }
+    }
+
+    /// What `thisObject` is for a script bound here: `(kind, index, sub index, property name)`.
+    pub(crate) fn bound_object(&self) -> (&'static str, i32, i32, &str) {
+        match self {
+            Self::LayerVisible(_) => ("layer", 0, 0, "visible"),
+            Self::LayerOrigin(_) => ("layer", 0, 0, "origin"),
+            Self::LayerScale(_) => ("layer", 0, 0, "scale"),
+            Self::LayerAngles(_) => ("layer", 0, 0, "angles"),
+            Self::LayerAlpha(_) => ("layer", 0, 0, "alpha"),
+            Self::LayerColor(_) => ("layer", 0, 0, "color"),
+            Self::LayerText(_) => ("layer", 0, 0, "text"),
+            Self::LayerParallaxDepth(_) => ("layer", 0, 0, "parallaxDepth"),
+            Self::LayerProp { property, .. } => ("layer", 0, 0, property),
+            Self::EffectVisible { effect_idx, .. } => ("effect", *effect_idx as i32, 0, "visible"),
+            Self::ShaderUniform { effect_idx, pass_idx, uniform, .. } => {
+                ("material", *effect_idx as i32, *pass_idx as i32, uniform)
+            }
+            Self::AnimLayerVisible { anim_idx, .. } => ("animation", *anim_idx as i32, 0, "visible"),
+            Self::AnimLayerRate { anim_idx, .. } => ("animation", *anim_idx as i32, 0, "rate"),
+            Self::AnimLayerBlend { anim_idx, .. } => ("animation", *anim_idx as i32, 0, "blend"),
+            Self::ParticleOverride { property, .. } => ("particle", 0, 0, property),
+            Self::SceneProp(property) => ("scene", 0, 0, property),
+            Self::Custom { key, .. } => ("layer", 0, 0, key),
         }
     }
 
@@ -264,6 +311,10 @@ impl LayerDirtyFlags {
     pub const PARTICLE_OVERRIDE: u32 = 1 << 10;
     pub const ORDER: u32 = 1 << 11;
     pub const BONES: u32 = 1 << 12;
+    /// A value in [`ScriptLayerState::props`] changed.
+    pub const PROPS: u32 = 1 << 13;
+    /// The layer got another parent or attachment.
+    pub const PARENT: u32 = 1 << 14;
 
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -290,6 +341,7 @@ impl LayerDirtyFlags {
 pub struct ScriptEffectState {
     pub name: String,
     pub visible: bool,
+    pub pass_count: usize,
     pub uniforms: AHashMap<String, ScriptValue>,
 }
 
@@ -308,6 +360,8 @@ pub struct ScriptAnimLayerState {
     pub additive: bool,
     pub loop_mode: String,
     pub ended_triggered: bool,
+    /// Created by `playSingleAnimation`, gone when it ends.
+    pub remove_at_end: bool,
 }
 
 impl Default for ScriptAnimLayerState {
@@ -326,6 +380,7 @@ impl Default for ScriptAnimLayerState {
             additive: true,
             loop_mode: "loop".to_string(),
             ended_triggered: false,
+            remove_at_end: false,
         }
     }
 }
@@ -358,6 +413,8 @@ pub struct ScriptVideoState {
     pub current_time: f32,
     pub duration: f32,
     pub loop_video: bool,
+    /// `current_time` was set by a script since the renderer last looked.
+    pub seek: bool,
 }
 
 impl Default for ScriptVideoState {
@@ -368,19 +425,63 @@ impl Default for ScriptVideoState {
             current_time: 0.0,
             duration: 0.0,
             loop_video: true,
+            seek: false,
         }
     }
+}
+
+/// Kind of scene object behind a layer, decides which members scripts see on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptLayerKind {
+    Image,
+    Text,
+    Particle,
+    Sound,
+    #[default]
+    Group,
+}
+
+impl ScriptLayerKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Text => "text",
+            Self::Particle => "particle",
+            Self::Sound => "sound",
+            Self::Group => "group",
+        }
+    }
+}
+
+/// Puppet animation a script can start by name.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptClip {
+    pub id: i64,
+    pub name: String,
+    pub frame_count: f32,
+    pub fps: f32,
+    pub loop_mode: String,
+}
+
+/// Puppet attachment point: bone index and transform relative to that bone.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptAttachment {
+    pub name: String,
+    pub bone: usize,
+    pub local: Mat4,
 }
 
 #[derive(Debug, Clone)]
 pub struct ScriptLayerState {
     pub id: i64,
     pub name: String,
+    pub kind: ScriptLayerKind,
     pub parent_index: Option<usize>,
+    /// Attachment of the parent set by `setParent`.
+    pub parent_attachment: Option<usize>,
     pub visible: bool,
     pub alpha: f32,
     pub origin: Vec3,
-    pub original_origin: Vec3,
     pub scale: Vec3,
     pub angles: Vec3,
     pub size: Vec2,
@@ -397,9 +498,18 @@ pub struct ScriptLayerState {
     pub bone_world_matrices: Vec<Mat4>,
     pub transform_matrix: Mat4,
     pub particle_overrides: AHashMap<String, ScriptValue>,
+    /// Everything without a field of its own, by scene.json name. The renderer fills in the initial values.
+    pub props: AHashMap<String, ScriptValue>,
+    pub timelines: Vec<ScriptTimeline>,
+    pub clips: Vec<ScriptClip>,
+    pub attachments: Vec<ScriptAttachment>,
+    pub bone_parents: Vec<i32>,
     pub sort_order: i32,
-    pub created_by_script: bool,
-    pub source_asset: Option<String>,
+    /// scene.json style description of a layer made by `createLayer`.
+    pub create_config: Option<JsonValue>,
+    /// Workshop item the creating script came from, its assets live in `workshop/<id>` folders.
+    pub workshop_id: String,
+    pub destroyed: bool,
     pub dirty: LayerDirtyFlags,
 }
 
@@ -408,11 +518,12 @@ impl Default for ScriptLayerState {
         Self {
             id: 0,
             name: String::new(),
+            kind: ScriptLayerKind::default(),
             parent_index: None,
+            parent_attachment: None,
             visible: true,
             alpha: 1.0,
             origin: Vec3::ZERO,
-            original_origin: Vec3::ZERO,
             scale: Vec3::ONE,
             angles: Vec3::ZERO,
             size: Vec2::ZERO,
@@ -429,9 +540,15 @@ impl Default for ScriptLayerState {
             bone_world_matrices: Vec::new(),
             transform_matrix: Mat4::IDENTITY,
             particle_overrides: AHashMap::new(),
+            props: AHashMap::new(),
+            timelines: Vec::new(),
+            clips: Vec::new(),
+            attachments: Vec::new(),
+            bone_parents: Vec::new(),
             sort_order: 0,
-            created_by_script: false,
-            source_asset: None,
+            create_config: None,
+            workshop_id: String::new(),
+            destroyed: false,
             dirty: LayerDirtyFlags::default(),
         }
     }
@@ -444,14 +561,22 @@ pub struct ScriptSceneState {
     pub runtime: f32,
     pub time_of_day: f32,
     pub canvas_size: Vec2,
+    /// Output resolution in pixels.
+    pub screen_size: Vec2,
     pub cursor_world: Vec2,
     pub cursor_left_down: bool,
-    /// `(left, right, average)` 16-band audio spectrum.
-    pub audio_16: ([f32; 16], [f32; 16], [f32; 16]),
     pub user_properties: AHashMap<String, ScriptValue>,
     pub layers: Vec<ScriptLayerState>,
+    /// scene.json objects by id, only filled when a script asks for initial configs.
+    pub initial_configs: AHashMap<i64, JsonValue>,
+    /// `general` and camera values by scene.json name, plus which of them scripts wrote since the last frame.
+    pub scene_props: AHashMap<String, ScriptValue>,
+    pub scene_props_dirty: bool,
     pub local_storage: AHashMap<String, String>,
+    pub local_storage_dirty: bool,
     pub custom_values: AHashMap<String, ScriptValue>,
+    /// Bit per audio resolution (16, 32, 64) a script registered buffers for.
+    pub audio_resolutions: u32,
 }
 
 impl Default for ScriptSceneState {
@@ -461,18 +586,43 @@ impl Default for ScriptSceneState {
             runtime: 0.0,
             time_of_day: 0.5,
             canvas_size: Vec2::new(1920.0, 1080.0),
+            screen_size: Vec2::new(1920.0, 1080.0),
             cursor_world: Vec2::ZERO,
             cursor_left_down: false,
-            audio_16: ([0.0; 16], [0.0; 16], [0.0; 16]),
             user_properties: AHashMap::new(),
             layers: Vec::new(),
+            initial_configs: AHashMap::new(),
+            scene_props: AHashMap::new(),
+            scene_props_dirty: false,
             local_storage: AHashMap::new(),
+            local_storage_dirty: false,
             custom_values: AHashMap::new(),
+            audio_resolutions: 0,
         }
     }
 }
 
+impl ScriptLayerState {
+    pub fn set_prop(&mut self, name: &str, val: ScriptValue) {
+        match self.props.get_mut(name) {
+            Some(old) if *old == val => return,
+            Some(old) => *old = val,
+            None => {
+                self.props.insert(name.to_string(), val);
+            }
+        }
+        self.dirty.insert(LayerDirtyFlags::PROPS);
+    }
+}
+
 impl ScriptSceneState {
+    fn set_scene_prop(&mut self, name: &str, val: ScriptValue) {
+        if self.scene_props.get(name) != Some(&val) {
+            self.scene_props.insert(name.to_string(), val);
+            self.scene_props_dirty = true;
+        }
+    }
+
     pub fn set_user_properties(&mut self, props: &UserProperties) {
         self.user_properties.clear();
         for (k, v) in &props.values {
@@ -482,11 +632,54 @@ impl ScriptSceneState {
     }
 
     pub fn find_layer_by_name(&self, name: &str) -> Option<usize> {
-        self.layers.iter().position(|l| l.name == name)
+        self.layers.iter().position(|l| l.name == name && !l.destroyed)
     }
 
     pub fn find_layer_by_id(&self, id: i64) -> Option<usize> {
-        self.layers.iter().position(|l| l.id == id)
+        self.layers.iter().position(|l| l.id == id && !l.destroyed)
+    }
+
+    /// Slots of all living layers in draw order. Slots never move, scripts address layers by position in this list.
+    pub fn layer_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.layers.len()).filter(|&i| !self.layers[i].destroyed).collect();
+        order.sort_by_key(|&i| self.layers[i].sort_order);
+        order
+    }
+
+    /// Move a layer to `index` in the draw order.
+    pub fn sort_layer(&mut self, slot: usize, index: usize) {
+        let mut order = self.layer_order();
+        order.retain(|&i| i != slot);
+        order.insert(index.min(order.len()), slot);
+        for (position, &i) in order.iter().enumerate() {
+            let layer = &mut self.layers[i];
+            if layer.sort_order != position as i32 {
+                layer.sort_order = position as i32;
+                layer.dirty.insert(LayerDirtyFlags::ORDER);
+            }
+        }
+    }
+
+    /// Timeline by animation or property name. `effect` limits the search to one effect, `None` to the layer's own
+    /// properties, and children of a group resolve to the animation that drives them.
+    fn find_timeline(&self, layer: usize, effect: Option<usize>, name: &str) -> Option<usize> {
+        let timelines = &self.layers.get(layer)?.timelines;
+        let found = timelines
+            .iter()
+            .position(|t| t.key.effect == effect && t.name == name && !name.is_empty())
+            .or_else(|| timelines.iter().position(|t| t.key.effect == effect && t.key.property == name))?;
+        Some(timelines[found].owner)
+    }
+
+    /// World transform of a bone, or of the layer itself when there is no such bone.
+    fn bone_world(&self, layer: usize, bone: i32) -> Mat4 {
+        let Some(l) = self.layers.get(layer) else {
+            return Mat4::IDENTITY;
+        };
+        match usize::try_from(bone).ok().and_then(|b| l.bone_world_matrices.get(b)) {
+            Some(m) => l.transform_matrix * *m,
+            None => l.transform_matrix,
+        }
     }
 
     pub fn clear_dirty_flags(&mut self) {
@@ -595,6 +788,15 @@ impl ScriptSceneState {
                 .and_then(|l| l.particle_overrides.get(property))
                 .cloned()
                 .unwrap_or(ScriptValue::Float(1.0)),
+            ScriptTarget::LayerProp { layer_idx, property } => self
+                .layers
+                .get(*layer_idx)
+                .and_then(|l| l.props.get(property))
+                .cloned()
+                .unwrap_or(ScriptValue::Null),
+            ScriptTarget::SceneProp(property) => {
+                self.scene_props.get(property).cloned().unwrap_or(ScriptValue::Null)
+            }
             ScriptTarget::Custom { key, .. } => self
                 .custom_values
                 .get(key)
@@ -759,6 +961,14 @@ impl ScriptSceneState {
                     l.dirty.insert(LayerDirtyFlags::PARTICLE_OVERRIDE);
                 }
             }
+            ScriptTarget::LayerProp { layer_idx, property } => {
+                if let Some(l) = self.layers.get_mut(*layer_idx) {
+                    l.set_prop(property, val);
+                }
+            }
+            ScriptTarget::SceneProp(property) => {
+                self.set_scene_prop(property, val);
+            }
             ScriptTarget::Custom { key, .. } => {
                 self.custom_values.insert(key.clone(), val);
             }
@@ -773,6 +983,18 @@ impl ScriptSceneState {
             return ended;
         }
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            for (i, t) in layer.timelines.iter_mut().enumerate() {
+                if t.owner == i {
+                    t.advance(dt);
+                }
+            }
+            for i in 0..layer.timelines.len() {
+                let owner = layer.timelines[i].owner;
+                if owner != i && layer.timelines[owner].moved {
+                    layer.timelines[i].frame = layer.timelines[owner].frame;
+                    layer.timelines[i].moved = true;
+                }
+            }
             for (anim_idx, anim) in layer.anim_layers.iter_mut().enumerate() {
                 if !anim.playing || anim.frame_count <= 0.0 || anim.fps <= 0.0 {
                     continue;
@@ -791,6 +1013,7 @@ impl ScriptSceneState {
                         anim.frame = max_frame;
                         anim.playing = false;
                         anim.ended_triggered = true;
+                        anim.visible &= !anim.remove_at_end;
                         ended.push((layer_idx, anim_idx));
                     } else if is_mirror {
                         anim.frame = (2.0 * max_frame - next).clamp(0.0, max_frame);
@@ -916,11 +1139,9 @@ pub fn install_environment<'js>(
     } else {
         ctx.eval::<(), _>(FALLBACK_BASECLASSES_JS)
             .map_err(|e| anyhow::anyhow!("eval fallback baseclasses failed: {e}"))?;
+        ctx.eval::<(), _>(FALLBACK_SCRIPT_PROPERTIES_JS)
+            .map_err(|e| anyhow::anyhow!("eval fallback createScriptProperties failed: {e}"))?;
     }
-
-    // Patch createScriptProperties to be resilient to edge cases (empty combo options, extra helpers).
-    ctx.eval::<(), _>(SCRIPT_PROPERTIES_PATCH_JS)
-        .map_err(|e| anyhow::anyhow!("patch createScriptProperties failed: {e}"))?;
 
     // 2. Load WE JS modules (`WEMath`, `WEVector`, `WEColor`) in dependency order.
     ctx.eval::<(), _>("globalThis.__wpe_modules = {};")
@@ -950,6 +1171,10 @@ pub fn install_environment<'js>(
         ctx.eval::<(), _>(assign.as_str())
             .with_context(|| format!("failed to load JS module {mod_name}"))?;
     }
+
+    // Patch standard WE helpers that may be absent from older on-disk JS module files.
+    ctx.eval::<(), _>(MODULE_EXTENSIONS_PATCH_JS)
+        .map_err(|e| anyhow::anyhow!("patch WEMath/WEVector extensions failed: {e}"))?;
 
     // 3. Register fast Rust host callbacks on `globalThis.__wpe`.
     register_host_callbacks(ctx, state)?;
@@ -1005,23 +1230,51 @@ fn register_host_callbacks<'js>(
         let st = state.clone();
         wpe.set(
             "createLayer",
-            Function::new(ctx.clone(), move |asset: String| -> i32 {
-                let mut s = st.borrow_mut();
-                let idx = s.layers.len();
-                let next_id = s.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
-                let mut layer = ScriptLayerState::default();
-                layer.id = next_id;
-                layer.name = if asset.is_empty() {
-                    format!("script_layer_{idx}")
-                } else {
-                    asset.clone()
+            Function::new(ctx.clone(), move |config: String, workshop_id: String| -> i32 {
+                let Ok(config) = serde_json::from_str::<JsonValue>(&config) else {
+                    return -1;
                 };
-                layer.sort_order = idx as i32;
-                layer.created_by_script = true;
-                layer.source_asset = if asset.is_empty() { None } else { Some(asset) };
-                layer.dirty.insert(LayerDirtyFlags::VISIBLE);
+                let kind = ["image", "text", "particle", "sound"]
+                    .into_iter()
+                    .find(|k| config.get(k).is_some_and(|v| !v.is_null()));
+                let kind = match kind {
+                    Some("image") => ScriptLayerKind::Image,
+                    Some("text") => ScriptLayerKind::Text,
+                    Some("particle") => ScriptLayerKind::Particle,
+                    Some("sound") => ScriptLayerKind::Sound,
+                    _ => ScriptLayerKind::Group,
+                };
+                let mut s = st.borrow_mut();
+                let slot = s.layers.len();
+                let id = s.layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+                let field = |name: &str| match config.get(name) {
+                    Some(JsonValue::Object(o)) => o.get("value").map(ScriptValue::from_json),
+                    other => other.map(ScriptValue::from_json),
+                };
+                let layer = ScriptLayerState {
+                    id,
+                    name: field("name").map(|v| v.as_string()).unwrap_or_default(),
+                    kind,
+                    visible: field("visible").is_none_or(|v| v.as_bool()),
+                    alpha: field("alpha").map_or(1.0, |v| v.as_f32()),
+                    origin: field("origin").map_or(Vec3::ZERO, |v| v.as_vec3()),
+                    scale: field("scale").map_or(Vec3::ONE, |v| v.as_vec3()),
+                    angles: field("angles").map_or(Vec3::ZERO, |v| v.as_vec3()),
+                    size: field("size").map_or(Vec2::ZERO, |v| v.as_vec2()),
+                    color: field("color").map_or(Vec3::ONE, |v| v.as_vec3()),
+                    text: field("text").map(|v| v.as_string()).unwrap_or_default(),
+                    parallax_depth: field("parallaxDepth").map_or(Vec2::ONE, |v| v.as_vec2()),
+                    parent_index: config
+                        .get("parent")
+                        .and_then(|p| p.as_i64())
+                        .and_then(|p| s.find_layer_by_id(p)),
+                    sort_order: s.layers.iter().map(|l| l.sort_order).max().unwrap_or(-1) + 1,
+                    create_config: Some(config.clone()),
+                    workshop_id,
+                    ..Default::default()
+                };
                 s.layers.push(layer);
-                idx as i32
+                slot as i32
             })?,
         )?;
     }
@@ -1029,12 +1282,15 @@ fn register_host_callbacks<'js>(
         let st = state.clone();
         wpe.set(
             "destroyLayer",
-            Function::new(ctx.clone(), move |idx: i32| {
-                if idx >= 0 {
-                    if let Some(l) = st.borrow_mut().layers.get_mut(idx as usize) {
+            Function::new(ctx.clone(), move |slot: i32| -> bool {
+                match st.borrow_mut().layers.get_mut(slot as usize) {
+                    Some(l) if !l.destroyed => {
+                        l.destroyed = true;
                         l.visible = false;
                         l.dirty.insert(LayerDirtyFlags::VISIBLE);
+                        true
                     }
+                    _ => false,
                 }
             })?,
         )?;
@@ -1043,12 +1299,89 @@ fn register_host_callbacks<'js>(
         let st = state.clone();
         wpe.set(
             "sortLayer",
-            Function::new(ctx.clone(), move |idx: i32, order: i32| {
-                if idx >= 0 {
-                    if let Some(l) = st.borrow_mut().layers.get_mut(idx as usize) {
-                        l.sort_order = order;
-                        l.dirty.insert(LayerDirtyFlags::ORDER);
+            Function::new(ctx.clone(), move |slot: i32, index: i32| -> bool {
+                let mut s = st.borrow_mut();
+                let alive = s.layers.get(slot as usize).is_some_and(|l| !l.destroyed);
+                if alive {
+                    s.sort_layer(slot as usize, index.max(0) as usize);
+                }
+                alive
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "layerOrder",
+            Function::new(ctx.clone(), move || -> Vec<i32> {
+                st.borrow().layer_order().into_iter().map(|i| i as i32).collect()
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "layerAt",
+            Function::new(ctx.clone(), move |index: i32| -> i32 {
+                let order = st.borrow().layer_order();
+                usize::try_from(index).ok().and_then(|i| order.get(i)).map_or(-1, |&i| i as i32)
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "getInitialConfig",
+            Function::new(ctx.clone(), move |slot: i32| -> String {
+                let s = st.borrow();
+                let Some(l) = s.layers.get(slot as usize) else {
+                    return "null".into();
+                };
+                let config = s.initial_configs.get(&l.id).or(l.create_config.as_ref());
+                config.unwrap_or(&JsonValue::Null).to_string()
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "setParent",
+            Function::new(ctx.clone(), move |slot: i32, parent: i32, attachment: i32, keep_in_place: bool| {
+                let mut s = st.borrow_mut();
+                let parent = usize::try_from(parent).ok().filter(|p| *p < s.layers.len());
+                // refuse cycles, the scene graph is evaluated parents first
+                let mut up = parent;
+                while let Some(p) = up {
+                    if p as i32 == slot {
+                        return;
                     }
+                    up = s.layers[p].parent_index;
+                }
+                let attachment = usize::try_from(attachment).ok();
+                let parent_world = match (parent, attachment) {
+                    (Some(p), Some(a)) => match s.layers[p].attachments.get(a) {
+                        Some(att) => s.bone_world(p, att.bone as i32) * att.local,
+                        None => s.layers[p].transform_matrix,
+                    },
+                    (Some(p), None) => s.layers[p].transform_matrix,
+                    (None, _) => Mat4::IDENTITY,
+                };
+                let Some(l) = s.layers.get_mut(slot as usize) else {
+                    return;
+                };
+                l.parent_index = parent;
+                l.parent_attachment = attachment;
+                l.dirty.insert(LayerDirtyFlags::PARENT);
+                if keep_in_place && attachment.is_some() {
+                    l.origin = Vec3::ZERO;
+                    l.angles = Vec3::ZERO;
+                } else if keep_in_place {
+                    let (scale, rotation, origin) =
+                        (parent_world.inverse() * l.transform_matrix).to_scale_rotation_translation();
+                    let (z, y, x) = rotation.to_euler(glam::EulerRot::ZYX);
+                    l.origin = origin;
+                    l.scale = scale;
+                    l.angles = Vec3::new(x, y, z);
                 }
             })?,
         )?;
@@ -1056,16 +1389,112 @@ fn register_host_callbacks<'js>(
     {
         let st = state.clone();
         wpe.set(
-            "getLayerOrder",
-            Function::new(ctx.clone(), move |idx: i32| -> i32 {
-                if idx < 0 {
-                    return -1;
+            "rotateObjectSpace",
+            Function::new(ctx.clone(), move |slot: i32, x: f64, y: f64, z: f64| {
+                if let Some(l) = st.borrow_mut().layers.get_mut(slot as usize) {
+                    let order = glam::EulerRot::ZYX;
+                    let current = glam::Quat::from_euler(order, l.angles.z, l.angles.y, l.angles.x);
+                    let turn = glam::Quat::from_euler(order, z as f32, y as f32, x as f32);
+                    let (z, y, x) = (current * turn).to_euler(order);
+                    l.angles = Vec3::new(x, y, z);
+                    l.dirty.insert(LayerDirtyFlags::TRANSFORM);
                 }
-                st.borrow()
-                    .layers
-                    .get(idx as usize)
-                    .map(|l| l.sort_order)
-                    .unwrap_or(-1)
+            })?,
+        )?;
+    }
+
+    // --- Property timelines ---
+    {
+        let st = state.clone();
+        wpe.set(
+            "findTimeline",
+            // effect: index, -1 for the layer's own properties, -2 for all of them
+            Function::new(ctx.clone(), move |slot: i32, effect: i32, name: String| -> i32 {
+                let s = st.borrow();
+                let slot = slot as usize;
+                let own = usize::try_from(effect).ok();
+                let mut found = s.find_timeline(slot, own, &name);
+                if found.is_none() && effect < 0 {
+                    let effects = s.layers.get(slot).map_or(0, |l| l.effects.len());
+                    found = (0..effects).find_map(|e| s.find_timeline(slot, Some(e), &name));
+                }
+                found.map_or(-1, |i| i as i32)
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "getTimelineProp",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, slot: i32, idx: i32, prop: String| -> rquickjs::Result<JsValue<'js>> {
+                    let s = st.borrow();
+                    let Some(t) = s.layers.get(slot as usize).and_then(|l| l.timelines.get(idx as usize)) else {
+                        return Ok(JsValue::new_undefined(ctx));
+                    };
+                    Ok(match prop.as_str() {
+                        "name" => rquickjs::String::from_str(ctx, &t.name)?.into_value(),
+                        "fps" => JsValue::new_float(ctx, t.fps as f64),
+                        "frameCount" => JsValue::new_float(ctx, t.frame_count as f64),
+                        "rate" => JsValue::new_float(ctx, t.rate as f64),
+                        "frame" => JsValue::new_float(ctx, t.frame as f64),
+                        "playing" => JsValue::new_bool(ctx, t.playing),
+                        _ => JsValue::new_undefined(ctx),
+                    })
+                },
+            )?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "timelineControl",
+            Function::new(ctx.clone(), move |slot: i32, idx: i32, cmd: String, value: f64| {
+                let mut s = st.borrow_mut();
+                let Some(t) = s.layers.get_mut(slot as usize).and_then(|l| l.timelines.get_mut(idx as usize)) else {
+                    return;
+                };
+                match cmd.as_str() {
+                    "play" => t.play(),
+                    "pause" => t.playing = false,
+                    "stop" => t.stop(),
+                    "rate" if value.is_finite() => t.rate = value as f32,
+                    "frame" if value.is_finite() => t.set_frame(value as f32),
+                    _ => {}
+                }
+            })?,
+        )?;
+    }
+
+    // --- Scene properties ---
+    {
+        let st = state.clone();
+        wpe.set(
+            "getSceneProp",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<JsValue<'js>> {
+                prop_to_js(&ctx, st.borrow().scene_props.get(&name))
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "setSceneProp",
+            Function::new(ctx.clone(), move |name: String, val: JsValue<'js>| {
+                let val = js_to_script_value(&val);
+                if val.is_usable() {
+                    st.borrow_mut().set_scene_prop(&name, val);
+                }
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "audioRegistered",
+            Function::new(ctx.clone(), move |bands: u32| {
+                st.borrow_mut().audio_resolutions |= bands;
             })?,
         )?;
     }
@@ -1106,6 +1535,10 @@ fn register_host_callbacks<'js>(
                     match prop.as_str() {
                         "id" => Ok(JsValue::new_number(ctx, l.id as f64)),
                         "name" => Ok(rquickjs::String::from_str(ctx, &l.name)?.into_value()),
+                        "kind" => Ok(rquickjs::String::from_str(ctx, l.kind.name())?.into_value()),
+                        "sortorder" => Ok(JsValue::new_int(ctx, l.sort_order)),
+                        "hasTextureAnimation" => Ok(JsValue::new_bool(ctx, l.tex_anim.is_some())),
+                        "hasVideo" => Ok(JsValue::new_bool(ctx, l.video.is_some())),
                         "parentIndex" => Ok(JsValue::new_int(
                             ctx,
                             l.parent_index.map(|p| p as i32).unwrap_or(-1),
@@ -1113,7 +1546,6 @@ fn register_host_callbacks<'js>(
                         "visible" => Ok(JsValue::new_bool(ctx, l.visible)),
                         "alpha" => Ok(JsValue::new_float(ctx, l.alpha as f64)),
                         "origin" => vec3_to_js_array(&ctx, l.origin),
-                        "originalOrigin" => vec3_to_js_array(&ctx, l.original_origin),
                         "scale" => vec3_to_js_array(&ctx, l.scale),
                         "angles" => vec3_to_js_array(&ctx, l.angles * (180.0 / std::f32::consts::PI)),
                         "size" => vec2_to_js_array(&ctx, l.size),
@@ -1130,13 +1562,7 @@ fn register_host_callbacks<'js>(
                         "effectCount" => Ok(JsValue::new_int(ctx, l.effects.len() as i32)),
                         "animLayerCount" => Ok(JsValue::new_int(ctx, l.anim_layers.len() as i32)),
                         "boneCount" => Ok(JsValue::new_int(ctx, l.bone_names.len() as i32)),
-                        _ => {
-                            if let Some(v) = l.particle_overrides.get(&prop) {
-                                script_value_to_js(&ctx, v)
-                            } else {
-                                Ok(JsValue::new_undefined(ctx))
-                            }
-                        }
+                        _ => prop_to_js(&ctx, l.props.get(&prop)),
                     }
                 },
             )?,
@@ -1152,7 +1578,7 @@ fn register_host_callbacks<'js>(
                     if idx < 0 {
                         return;
                     }
-                    let sv = js_to_script_value(&val);
+                    let sv = if prop == "text" { js_to_text(&val) } else { js_to_script_value(&val) };
                     let mut s = st.borrow_mut();
                     let Some(l) = s.layers.get_mut(idx as usize) else {
                         return;
@@ -1229,16 +1655,49 @@ fn register_host_callbacks<'js>(
                             l.vertical_align = sv.as_string();
                             l.dirty.insert(LayerDirtyFlags::TEXT);
                         }
+                        "sortorder" => {
+                            l.sort_order = sv.as_f32() as i32;
+                            l.dirty.insert(LayerDirtyFlags::ORDER);
+                        }
                         "name" => {
                             l.name = sv.as_string();
                         }
-                        _ => {
-                            l.particle_overrides.insert(prop, sv);
-                            l.dirty.insert(LayerDirtyFlags::PARTICLE_OVERRIDE);
-                        }
+                        _ if sv.is_usable() => l.set_prop(&prop, sv),
+                        _ => {}
                     }
                 },
             )?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "getParticleProp",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, slot: i32, prop: String| -> rquickjs::Result<JsValue<'js>> {
+                    let s = st.borrow();
+                    match s.layers.get(slot as usize).and_then(|l| l.particle_overrides.get(&prop)) {
+                        Some(v) => script_value_to_js(&ctx, v),
+                        None if prop == "colorn" => script_value_to_js(&ctx, &ScriptValue::Vec3(Vec3::ONE)),
+                        None => Ok(JsValue::new_float(ctx, 1.0)),
+                    }
+                },
+            )?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "setParticleProp",
+            Function::new(ctx.clone(), move |slot: i32, prop: String, val: JsValue<'js>| {
+                let val = js_to_script_value(&val);
+                let mut s = st.borrow_mut();
+                if let Some(l) = s.layers.get_mut(slot as usize).filter(|_| val.is_usable()) {
+                    l.particle_overrides.insert(prop, val);
+                    l.dirty.insert(LayerDirtyFlags::PARTICLE_OVERRIDE);
+                }
+            })?,
         )?;
     }
 
@@ -1284,56 +1743,50 @@ fn register_host_callbacks<'js>(
         let st = state.clone();
         wpe.set(
             "getBoneTransform",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, layer_idx: i32, bone_idx: i32| -> rquickjs::Result<JsValue<'js>> {
-                    let s = st.borrow();
-                    let mat = if layer_idx >= 0 && bone_idx >= 0 {
-                        s.layers
-                            .get(layer_idx as usize)
-                            .and_then(|l| l.bone_world_matrices.get(bone_idx as usize).copied())
-                            .unwrap_or_else(|| {
-                                s.layers
-                                    .get(layer_idx as usize)
-                                    .map(|l| Mat4::from_translation(l.origin))
-                                    .unwrap_or(Mat4::IDENTITY)
-                            })
-                    } else if layer_idx >= 0 {
-                        s.layers
-                            .get(layer_idx as usize)
-                            .map(|l| Mat4::from_translation(l.origin))
-                            .unwrap_or(Mat4::IDENTITY)
-                    } else {
-                        Mat4::IDENTITY
-                    };
-                    mat4_to_js_array(&ctx, mat)
-                },
-            )?,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, slot: i32, bone: i32| -> rquickjs::Result<JsValue<'js>> {
+                mat4_to_js_array(&ctx, st.borrow().bone_world(slot as usize, bone))
+            })?,
         )?;
     }
     {
         let st = state.clone();
         wpe.set(
-            "setBoneTransform",
-            Function::new(
-                ctx.clone(),
-                move |layer_idx: i32, bone_idx: i32, elems: Vec<f64>| {
-                    if layer_idx < 0 || bone_idx < 0 || elems.len() != 16 {
-                        return;
-                    }
-                    let mut arr = [0.0f32; 16];
-                    for (i, v) in elems.iter().enumerate() {
-                        arr[i] = *v as f32;
-                    }
-                    let mut s = st.borrow_mut();
-                    if let Some(l) = s.layers.get_mut(layer_idx as usize) {
-                        if let Some(slot) = l.bone_world_matrices.get_mut(bone_idx as usize) {
-                            *slot = Mat4::from_cols_array(&arr);
-                            l.dirty.insert(LayerDirtyFlags::BONES);
-                        }
-                    }
-                },
-            )?,
+            "getBoneParentIndex",
+            Function::new(ctx.clone(), move |slot: i32, bone: i32| -> i32 {
+                let s = st.borrow();
+                let parents = s.layers.get(slot as usize).map(|l| l.bone_parents.as_slice()).unwrap_or_default();
+                usize::try_from(bone).ok().and_then(|b| parents.get(b)).copied().unwrap_or(-1)
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "getAttachmentIndex",
+            Function::new(ctx.clone(), move |slot: i32, name: String| -> i32 {
+                let s = st.borrow();
+                let list = s.layers.get(slot as usize).map(|l| l.attachments.as_slice()).unwrap_or_default();
+                list.iter()
+                    .position(|a| a.name == name)
+                    .or_else(|| name.parse().ok().filter(|i| *i < list.len()))
+                    .map_or(-1, |i| i as i32)
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "getAttachmentMatrix",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, slot: i32, idx: i32| -> rquickjs::Result<JsValue<'js>> {
+                let s = st.borrow();
+                let slot = slot as usize;
+                let attachment = usize::try_from(idx).ok().and_then(|i| s.layers.get(slot)?.attachments.get(i));
+                let world = match attachment {
+                    Some(a) => s.bone_world(slot, a.bone as i32) * a.local,
+                    None => s.bone_world(slot, -1),
+                };
+                mat4_to_js_array(&ctx, world)
+            })?,
         )?;
     }
 
@@ -1388,6 +1841,7 @@ fn register_host_callbacks<'js>(
                     match prop.as_str() {
                         "name" => Ok(rquickjs::String::from_str(ctx, &e.name)?.into_value()),
                         "visible" => Ok(JsValue::new_bool(ctx, e.visible)),
+                        "passCount" => Ok(JsValue::new_int(ctx, e.pass_count as i32)),
                         other => {
                             if let Some(v) = e.uniforms.get(other) {
                                 script_value_to_js(&ctx, v)
@@ -1492,6 +1946,7 @@ fn register_host_callbacks<'js>(
                             Ok(JsValue::new_float(ctx, d as f64))
                         }
                         "playing" => Ok(JsValue::new_bool(ctx, a.playing)),
+                        "additive" => Ok(JsValue::new_bool(ctx, a.additive)),
                         _ => Ok(JsValue::new_undefined(ctx)),
                     }
                 },
@@ -1541,6 +1996,8 @@ fn register_host_callbacks<'js>(
                             }
                         }
                         "playing" => a.playing = sv.as_bool(),
+                        "additive" => a.additive = sv.as_bool(),
+                        "name" => a.name = sv.as_string(),
                         _ => {}
                     }
                     l.dirty.insert(LayerDirtyFlags::ANIM_LAYERS);
@@ -1567,6 +2024,10 @@ fn register_host_callbacks<'js>(
                     };
                     match cmd.as_str() {
                         "play" => {
+                            // a finished single shot animation starts over
+                            if a.ended_triggered {
+                                a.frame = if a.rate < 0.0 { a.frame_count } else { 0.0 };
+                            }
                             a.playing = true;
                             a.ended_triggered = false;
                         }
@@ -1581,6 +2042,67 @@ fn register_host_callbacks<'js>(
                     l.dirty.insert(LayerDirtyFlags::ANIM_LAYERS);
                 },
             )?,
+        )?;
+    }
+
+    {
+        let st = state.clone();
+        wpe.set(
+            "createAnimLayer",
+            Function::new(ctx.clone(), move |slot: i32, animation: String, once: bool| -> i32 {
+                let mut s = st.borrow_mut();
+                let Some(l) = s.layers.get_mut(slot as usize) else {
+                    return -1;
+                };
+                let Some(clip) = l.clips.iter().find(|c| c.name == animation || c.id.to_string() == animation) else {
+                    return -1;
+                };
+                let layer = ScriptAnimLayerState {
+                    name: clip.name.clone(),
+                    animation_id: clip.id,
+                    frame_count: clip.frame_count,
+                    fps: clip.fps,
+                    additive: false,
+                    loop_mode: if once { "single".into() } else { clip.loop_mode.clone() },
+                    remove_at_end: once,
+                    ..Default::default()
+                };
+                // reuse the slot of a single shot that already ended, indices of live layers have to stay
+                let free = l.anim_layers.iter().position(|a| a.remove_at_end && a.ended_triggered && !a.visible);
+                l.dirty.insert(LayerDirtyFlags::ANIM_LAYERS);
+                match free {
+                    Some(i) => {
+                        l.anim_layers[i] = layer;
+                        i as i32
+                    }
+                    None => {
+                        l.anim_layers.push(layer);
+                        l.anim_layers.len() as i32 - 1
+                    }
+                }
+            })?,
+        )?;
+    }
+    {
+        let st = state.clone();
+        wpe.set(
+            "destroyAnimLayer",
+            Function::new(ctx.clone(), move |slot: i32, idx: i32| -> bool {
+                let mut s = st.borrow_mut();
+                let Some(l) = s.layers.get_mut(slot as usize) else {
+                    return false;
+                };
+                let Some(a) = l.anim_layers.get_mut(idx as usize) else {
+                    return false;
+                };
+                a.visible = false;
+                a.playing = false;
+                a.ended_triggered = true;
+                a.remove_at_end = true;
+                a.name.clear();
+                l.dirty.insert(LayerDirtyFlags::ANIM_LAYERS);
+                true
+            })?,
         )?;
     }
 
@@ -1675,6 +2197,10 @@ fn register_host_callbacks<'js>(
                         t.playing = false;
                         t.frame = 0.0;
                     }
+                    "join" => {
+                        t.playing = true;
+                        t.rate = 1.0;
+                    }
                     _ => {}
                 }
                 l.dirty.insert(LayerDirtyFlags::TEX_ANIM);
@@ -1739,6 +2265,7 @@ fn register_host_callbacks<'js>(
                             let f = sv.as_f32();
                             if f.is_finite() {
                                 v.current_time = f;
+                                v.seek = true;
                             }
                         }
                         "loop" => v.loop_video = sv.as_bool(),
@@ -1769,6 +2296,7 @@ fn register_host_callbacks<'js>(
                     "stop" => {
                         v.playing = false;
                         v.current_time = 0.0;
+                        v.seek = true;
                     }
                     _ => {}
                 }
@@ -1792,7 +2320,11 @@ fn register_host_callbacks<'js>(
         wpe.set(
             "storageSet",
             Function::new(ctx.clone(), move |key: String, val: String| {
-                st.borrow_mut().local_storage.insert(key, val);
+                let mut s = st.borrow_mut();
+                if s.local_storage.get(&key) != Some(&val) {
+                    s.local_storage.insert(key, val);
+                    s.local_storage_dirty = true;
+                }
             })?,
         )?;
     }
@@ -1800,8 +2332,11 @@ fn register_host_callbacks<'js>(
         let st = state.clone();
         wpe.set(
             "storageRemove",
-            Function::new(ctx.clone(), move |key: String| {
-                st.borrow_mut().local_storage.remove(&key);
+            Function::new(ctx.clone(), move |key: String| -> bool {
+                let mut s = st.borrow_mut();
+                let removed = s.local_storage.remove(&key).is_some();
+                s.local_storage_dirty |= removed;
+                removed
             })?,
         )?;
     }
@@ -1809,11 +2344,19 @@ fn register_host_callbacks<'js>(
         let st = state.clone();
         wpe.set(
             "storageClear",
-            Function::new(ctx.clone(), move || {
-                st.borrow_mut().local_storage.clear();
+            Function::new(ctx.clone(), move |prefix: String| -> bool {
+                let mut s = st.borrow_mut();
+                s.local_storage.retain(|k, _| !k.starts_with(&prefix));
+                s.local_storage_dirty = true;
+                true
             })?,
         )?;
     }
+
+    wpe.set(
+        "testClock",
+        Function::new(ctx.clone(), || std::env::var("WPE_FAKE_CLOCK").unwrap_or_default())?,
+    )?;
 
     // --- Console log sink ---
     wpe.set(
@@ -1828,6 +2371,27 @@ fn register_host_callbacks<'js>(
 
     ctx.globals().set("__wpe", wpe)?;
     Ok(())
+}
+
+/// Vectors travel as arrays, the accessors in bridge.js wrap them.
+fn prop_to_js<'js>(ctx: &Ctx<'js>, val: Option<&ScriptValue>) -> rquickjs::Result<JsValue<'js>> {
+    match val {
+        Some(ScriptValue::Vec2(v)) => vec2_to_js_array(ctx, *v),
+        Some(ScriptValue::Vec3(v)) => vec3_to_js_array(ctx, *v),
+        Some(v) => script_value_to_js(ctx, v),
+        None => Ok(JsValue::new_undefined(ctx.clone())),
+    }
+}
+
+/// Text layers show whatever `String(value)` gives in JS.
+pub(crate) fn js_to_text<'js>(val: &JsValue<'js>) -> ScriptValue {
+    if val.is_undefined() || val.is_null() {
+        return ScriptValue::Null;
+    }
+    match val.get::<rquickjs::Coerced<String>>() {
+        Ok(text) => ScriptValue::String(text.0),
+        Err(_) => ScriptValue::Null,
+    }
 }
 
 fn vec2_to_js_array<'js>(ctx: &Ctx<'js>, v: Vec2) -> rquickjs::Result<JsValue<'js>> {
@@ -1853,9 +2417,8 @@ fn mat4_to_js_array<'js>(ctx: &Ctx<'js>, m: Mat4) -> rquickjs::Result<JsValue<'j
     Ok(arr.into_value())
 }
 
-const SCRIPT_PROPERTIES_PATCH_JS: &str = r#"
+const FALLBACK_SCRIPT_PROPERTIES_JS: &str = r#"
 (function() {
-  const orig = globalThis.createScriptProperties;
   globalThis.createScriptProperties = function() {
     const vars = {};
     const obj = {
@@ -1921,586 +2484,10 @@ const SCRIPT_PROPERTIES_PATCH_JS: &str = r#"
     };
     return obj;
   };
-  void orig;
 })();
 "#;
 
-const BRIDGE_RUNTIME_JS: &str = r#"
-(function() {
-  const __wpe = globalThis.__wpe;
-
-  globalThis.__wpe_mkVec2 = (x, y) => new Vec2(x, y);
-  globalThis.__wpe_mkVec3 = (x, y, z) => new Vec3(x, y, z);
-  globalThis.__wpe_mkVec4 = (x, y, z, w) => new Vec4(x, y, z, w);
-
-  // Per-frame cached values pushed from Rust once per tick (zero FFI overhead per read).
-  const frame = globalThis.__wpe_frame = {
-    frametime: 1 / 60,
-    runtime: 0,
-    timeOfDay: 0.5,
-    canvasW: 1920,
-    canvasH: 1080,
-    cursorX: 0,
-    cursorY: 0,
-    cursorDown: false
-  };
-
-  // --- Audio buffer registry (16 / 32 / 64 bands, updated in-place every frame) ---
-  const audioBuffers = [];
-  function makeAudioBuffer(res) {
-    const len = (res === 32 || res === 64) ? res : 16;
-    const buf = {
-      left: new Array(len).fill(0),
-      right: new Array(len).fill(0),
-      average: new Array(len).fill(0),
-      _res: len
-    };
-    audioBuffers.push(buf);
-    return buf;
-  }
-  globalThis.__wpe_updateAudio = function(left16, right16, avg16) {
-    for (let b = 0; b < audioBuffers.length; b++) {
-      const buf = audioBuffers[b];
-      const len = buf._res;
-      if (len === 16) {
-        for (let i = 0; i < 16; i++) {
-          buf.left[i] = left16[i];
-          buf.right[i] = right16[i];
-          buf.average[i] = avg16[i];
-        }
-      } else {
-        const scale = 15 / (len - 1);
-        for (let i = 0; i < len; i++) {
-          const pos = i * scale;
-          const i0 = Math.floor(pos);
-          const i1 = Math.min(15, i0 + 1);
-          const t = pos - i0;
-          buf.left[i] = left16[i0] + (left16[i1] - left16[i0]) * t;
-          buf.right[i] = right16[i0] + (right16[i1] - right16[i0]) * t;
-          buf.average[i] = avg16[i0] + (avg16[i1] - avg16[i0]) * t;
-        }
-      }
-    }
-  };
-
-  // --- Timer queue (supports both WE's cancel-fn return AND clearTimeout(id/fn)) ---
-  let nextTimerId = 1;
-  const timers = [];
-  function scheduleTimeout(fn, delayMs) {
-    if (typeof fn !== 'function') return function() {};
-    const id = nextTimerId++;
-    const entry = {
-      id: id,
-      fn: fn,
-      remaining: Math.max(0, Number(delayMs) || 0),
-      canceled: false
-    };
-    timers.push(entry);
-    const cancel = function() { entry.canceled = true; };
-    cancel._timerId = id;
-    return cancel;
-  }
-  function cancelTimeout(handle) {
-    if (typeof handle === 'function') {
-      handle();
-      return;
-    }
-    for (let i = 0; i < timers.length; i++) {
-      if (timers[i].id === handle) {
-        timers[i].canceled = true;
-      }
-    }
-  }
-  globalThis.__wpe_tickTimers = function(dtMs) {
-    if (timers.length === 0) return;
-    const due = [];
-    let write = 0;
-    for (let i = 0; i < timers.length; i++) {
-      const t = timers[i];
-      if (t.canceled) continue;
-      t.remaining -= dtMs;
-      if (t.remaining <= 0) {
-        due.push(t);
-      } else {
-        timers[write++] = t;
-      }
-    }
-    timers.length = write;
-    for (let i = 0; i < due.length; i++) {
-      if (!due[i].canceled) {
-        try { due[i].fn(); } catch (e) {
-          __wpe.log(2, 'timer error: ' + (e && e.message ? e.message : String(e)));
-        }
-      }
-    }
-  };
-  globalThis.setTimeout = scheduleTimeout;
-  globalThis.clearTimeout = cancelTimeout;
-
-  // --- Animation ended-callback registry ---
-  const animEndedCallbacks = new Map(); // key: "layerIdx:animIdx" -> Set<fn>
-  globalThis.__wpe_fireAnimEnded = function(layerIdx, animIdx) {
-    const key = layerIdx + ':' + animIdx;
-    const cbs = animEndedCallbacks.get(key);
-    if (!cbs || cbs.size === 0) return;
-    for (const fn of Array.from(cbs)) {
-      try { fn(); } catch (e) {
-        __wpe.log(2, 'anim ended callback error: ' + (e && e.message ? e.message : String(e)));
-      }
-    }
-  };
-
-  // --- Standalone property keyframe IAnimation controller ---
-  class IAnimation {
-    constructor(name) {
-      this._name = name || '';
-      this._rate = 1;
-      this._frame = 0;
-      this._frameCount = 30;
-      this._fps = 30;
-      this._playing = false;
-      this._ended = new Set();
-    }
-    get name() { return this._name; }
-    get rate() { return this._rate; }
-    set rate(v) { this._rate = Number(v) || 0; }
-    get frameCount() { return this._frameCount; }
-    get fps() { return this._fps; }
-    get duration() { return this._fps > 0 ? this._frameCount / this._fps : 0; }
-    play() { this._playing = true; }
-    pause() { this._playing = false; }
-    stop() { this._playing = false; this._frame = 0; }
-    isPlaying() { return this._playing; }
-    getFrame() { return this._frame; }
-    setFrame(f) { this._frame = Number(f) || 0; }
-    addEndedCallback(fn) { if (typeof fn === 'function') this._ended.add(fn); }
-    removeEndedCallback(fn) { this._ended.delete(fn); }
-    getAnimation() { return this; }
-  }
-
-  // --- IAnimationLayer proxy ---
-  const animLayerCache = new Map();
-  class IAnimationLayer {
-    constructor(layerIdx, animIdx) {
-      this._layerIdx = layerIdx;
-      this._animIdx = animIdx;
-      this._key = layerIdx + ':' + animIdx;
-    }
-    get id() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'id'); }
-    get name() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'name'); }
-    get visible() { return !!__wpe.getAnimProp(this._layerIdx, this._animIdx, 'visible'); }
-    set visible(v) { __wpe.setAnimProp(this._layerIdx, this._animIdx, 'visible', !!v); }
-    get rate() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'rate'); }
-    set rate(v) { __wpe.setAnimProp(this._layerIdx, this._animIdx, 'rate', Number(v)); }
-    get blend() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'blend'); }
-    set blend(v) { __wpe.setAnimProp(this._layerIdx, this._animIdx, 'blend', Number(v)); }
-    get frameCount() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'frameCount'); }
-    get fps() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'fps'); }
-    get duration() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'duration'); }
-    getFrame() { return __wpe.getAnimProp(this._layerIdx, this._animIdx, 'frame'); }
-    setFrame(f) { __wpe.setAnimProp(this._layerIdx, this._animIdx, 'frame', Number(f)); }
-    isPlaying() { return !!__wpe.getAnimProp(this._layerIdx, this._animIdx, 'playing'); }
-    play() { __wpe.animControl(this._layerIdx, this._animIdx, 'play'); }
-    pause() { __wpe.animControl(this._layerIdx, this._animIdx, 'pause'); }
-    stop() { __wpe.animControl(this._layerIdx, this._animIdx, 'stop'); }
-    addEndedCallback(fn) {
-      if (typeof fn !== 'function') return;
-      let set = animEndedCallbacks.get(this._key);
-      if (!set) { set = new Set(); animEndedCallbacks.set(this._key, set); }
-      set.add(fn);
-    }
-    removeEndedCallback(fn) {
-      const set = animEndedCallbacks.get(this._key);
-      if (set) set.delete(fn);
-    }
-    getAnimation() { return this; }
-  }
-  function getAnimLayerWrapper(layerIdx, animIdx) {
-    const key = layerIdx + ':' + animIdx;
-    let w = animLayerCache.get(key);
-    if (!w) {
-      w = new IAnimationLayer(layerIdx, animIdx);
-      animLayerCache.set(key, w);
-    }
-    return w;
-  }
-
-  // --- ITextureAnimation proxy ---
-  class ITextureAnimation {
-    constructor(layerIdx) { this._layerIdx = layerIdx; }
-    get rate() { return __wpe.getTexAnimProp(this._layerIdx, 'rate'); }
-    set rate(v) { __wpe.setTexAnimProp(this._layerIdx, 'rate', Number(v)); }
-    get frameCount() { return __wpe.getTexAnimProp(this._layerIdx, 'frameCount'); }
-    get fps() { return __wpe.getTexAnimProp(this._layerIdx, 'fps'); }
-    get duration() { return __wpe.getTexAnimProp(this._layerIdx, 'duration'); }
-    getFrame() { return __wpe.getTexAnimProp(this._layerIdx, 'frame'); }
-    setFrame(f) { __wpe.setTexAnimProp(this._layerIdx, 'frame', Number(f)); }
-    isPlaying() { return !!__wpe.getTexAnimProp(this._layerIdx, 'playing'); }
-    play() { __wpe.texAnimControl(this._layerIdx, 'play'); }
-    pause() { __wpe.texAnimControl(this._layerIdx, 'pause'); }
-    stop() { __wpe.texAnimControl(this._layerIdx, 'stop'); }
-  }
-
-  // --- IVideoTexture proxy ---
-  class IVideoTexture {
-    constructor(layerIdx) { this._layerIdx = layerIdx; }
-    get rate() { return __wpe.getVideoProp(this._layerIdx, 'rate'); }
-    set rate(v) { __wpe.setVideoProp(this._layerIdx, 'rate', Number(v)); }
-    get duration() { return __wpe.getVideoProp(this._layerIdx, 'duration'); }
-    get loop() { return !!__wpe.getVideoProp(this._layerIdx, 'loop'); }
-    set loop(v) { __wpe.setVideoProp(this._layerIdx, 'loop', !!v); }
-    isPlaying() { return !!__wpe.getVideoProp(this._layerIdx, 'playing'); }
-    getCurrentTime() { return __wpe.getVideoProp(this._layerIdx, 'currentTime'); }
-    setCurrentTime(t) { __wpe.setVideoProp(this._layerIdx, 'currentTime', Number(t)); }
-    play() { __wpe.videoControl(this._layerIdx, 'play'); }
-    pause() { __wpe.videoControl(this._layerIdx, 'pause'); }
-    stop() { __wpe.videoControl(this._layerIdx, 'stop'); }
-  }
-
-  // --- IEffect proxy (supports dynamic shader uniform properties) ---
-  function makeEffectWrapper(layerIdx, effIdx) {
-    const target = { _layerIdx: layerIdx, _effIdx: effIdx };
-    return new Proxy(target, {
-      get(t, prop) {
-        if (typeof prop === 'symbol') return undefined;
-        if (prop === '_layerIdx') return layerIdx;
-        if (prop === '_effIdx') return effIdx;
-        if (prop === 'name') return __wpe.getEffectProp(layerIdx, effIdx, 'name');
-        if (prop === 'visible') return !!__wpe.getEffectProp(layerIdx, effIdx, 'visible');
-        return __wpe.getEffectProp(layerIdx, effIdx, prop);
-      },
-      set(t, prop, value) {
-        if (typeof prop === 'symbol') return false;
-        __wpe.setEffectProp(layerIdx, effIdx, prop, value);
-        return true;
-      }
-    });
-  }
-
-  // --- ILayer proxy ---
-  const layerCache = new Map();
-  class ILayer {
-    constructor(idx) {
-      this._idx = idx;
-      this._defaultAnim = null;
-      this._texAnim = null;
-      this._videoTex = null;
-    }
-    get id() { return __wpe.getLayerProp(this._idx, 'id'); }
-    get name() { return __wpe.getLayerProp(this._idx, 'name'); }
-    set name(v) { __wpe.setLayerProp(this._idx, 'name', String(v)); }
-    get visible() { return !!__wpe.getLayerProp(this._idx, 'visible'); }
-    set visible(v) { __wpe.setLayerProp(this._idx, 'visible', !!v); }
-    get alpha() { return __wpe.getLayerProp(this._idx, 'alpha'); }
-    set alpha(v) { __wpe.setLayerProp(this._idx, 'alpha', Number(v)); }
-    get origin() {
-      const a = __wpe.getLayerProp(this._idx, 'origin');
-      return a ? new Vec3(a[0], a[1], a[2]) : new Vec3(0, 0, 0);
-    }
-    set origin(v) { __wpe.setLayerProp(this._idx, 'origin', v); }
-    get originalOrigin() {
-      const a = __wpe.getLayerProp(this._idx, 'originalOrigin');
-      return a ? new Vec3(a[0], a[1], a[2]) : new Vec3(0, 0, 0);
-    }
-    get scale() {
-      const a = __wpe.getLayerProp(this._idx, 'scale');
-      return a ? new Vec3(a[0], a[1], a[2]) : new Vec3(1, 1, 1);
-    }
-    set scale(v) { __wpe.setLayerProp(this._idx, 'scale', v); }
-    get angles() {
-      const a = __wpe.getLayerProp(this._idx, 'angles');
-      return a ? new Vec3(a[0], a[1], a[2]) : new Vec3(0, 0, 0);
-    }
-    set angles(v) { __wpe.setLayerProp(this._idx, 'angles', v); }
-    get size() {
-      const a = __wpe.getLayerProp(this._idx, 'size');
-      return a ? new Vec2(a[0], a[1]) : new Vec2(0, 0);
-    }
-    set size(v) { __wpe.setLayerProp(this._idx, 'size', v); }
-    get color() {
-      const a = __wpe.getLayerProp(this._idx, 'color');
-      return a ? new Vec3(a[0], a[1], a[2]) : new Vec3(1, 1, 1);
-    }
-    set color(v) { __wpe.setLayerProp(this._idx, 'color', v); }
-    get text() { return __wpe.getLayerProp(this._idx, 'text') || ''; }
-    set text(v) { __wpe.setLayerProp(this._idx, 'text', String(v)); }
-    get parallaxDepth() {
-      const a = __wpe.getLayerProp(this._idx, 'parallaxDepth');
-      return a ? new Vec2(a[0], a[1]) : new Vec2(1, 1);
-    }
-    set parallaxDepth(v) { __wpe.setLayerProp(this._idx, 'parallaxDepth', v); }
-    get horizontalalign() { return __wpe.getLayerProp(this._idx, 'horizontalalign') || 'center'; }
-    set horizontalalign(v) { __wpe.setLayerProp(this._idx, 'horizontalalign', String(v)); }
-    get verticalalign() { return __wpe.getLayerProp(this._idx, 'verticalalign') || 'center'; }
-    set verticalalign(v) { __wpe.setLayerProp(this._idx, 'verticalalign', String(v)); }
-    get solid() { return true; }
-    set solid(v) { void v; }
-    getParent() {
-      const p = __wpe.getLayerProp(this._idx, 'parentIndex');
-      return p >= 0 ? getLayerWrapper(p) : null;
-    }
-    getChildren() {
-      const indices = __wpe.getChildIndices(this._idx);
-      return indices.map(i => getLayerWrapper(i));
-    }
-    getTransformMatrix() {
-      const m = __wpe.getLayerProp(this._idx, 'transformMatrix');
-      return new Mat4(m);
-    }
-    getEffectCount() { return __wpe.getLayerProp(this._idx, 'effectCount') || 0; }
-    getEffect(idxOrName) {
-      let idx = -1;
-      if (typeof idxOrName === 'number') {
-        idx = idxOrName | 0;
-      } else if (typeof idxOrName === 'string') {
-        idx = __wpe.findEffect(this._idx, idxOrName);
-      }
-      const count = this.getEffectCount();
-      if (idx < 0 || idx >= count) return null;
-      return makeEffectWrapper(this._idx, idx);
-    }
-    getAnimationLayerCount() { return __wpe.getLayerProp(this._idx, 'animLayerCount') || 0; }
-    getAnimationLayer(idxOrName) {
-      let idx = -1;
-      if (typeof idxOrName === 'number') {
-        idx = idxOrName | 0;
-      } else if (typeof idxOrName === 'string') {
-        idx = __wpe.findAnimLayer(this._idx, idxOrName);
-      }
-      const count = this.getAnimationLayerCount();
-      if (idx < 0 || idx >= count) return null;
-      return getAnimLayerWrapper(this._idx, idx);
-    }
-    getAnimation(name) {
-      if (typeof name === 'string' || typeof name === 'number') {
-        const al = this.getAnimationLayer(name);
-        if (al) return al;
-      }
-      if (!this._defaultAnim) this._defaultAnim = new IAnimation(this.name);
-      return this._defaultAnim;
-    }
-    getTextureAnimation() {
-      if (!this._texAnim) this._texAnim = new ITextureAnimation(this._idx);
-      return this._texAnim;
-    }
-    getVideoTexture() {
-      if (!this._videoTex) this._videoTex = new IVideoTexture(this._idx);
-      return this._videoTex;
-    }
-    getBoneCount() { return __wpe.getLayerProp(this._idx, 'boneCount') || 0; }
-    getBoneIndex(name) { return __wpe.getBoneIndex(this._idx, String(name)); }
-    getBoneName(idx) { return __wpe.getBoneName(this._idx, idx | 0); }
-    getBoneTransform(idx) {
-      const m = __wpe.getBoneTransform(this._idx, idx | 0);
-      return new Mat4(m);
-    }
-    setBoneTransform(idx, mat) {
-      if (mat && Array.isArray(mat.m) && mat.m.length === 16) {
-        __wpe.setBoneTransform(this._idx, idx | 0, mat.m);
-      }
-    }
-    getBoneParentIndex() { return -1; }
-    play() { /* sound/video no-op fallback */ }
-    pause() {}
-    stop() {}
-    isPlaying() { return false; }
-  }
-
-  function getLayerWrapper(idx) {
-    if (idx < 0 || idx >= __wpe.layerCount()) return null;
-    let w = layerCache.get(idx);
-    if (!w) {
-      w = new ILayer(idx);
-      layerCache.set(idx, w);
-    }
-    return w;
-  }
-
-  globalThis.__wpe_getLayer = getLayerWrapper;
-  globalThis.__wpe_getAnimLayer = getAnimLayerWrapper;
-  globalThis.__wpe_makePropObject = function(layerIdx, animIdx) {
-    if (layerIdx >= 0 && animIdx >= 0) {
-      return getAnimLayerWrapper(layerIdx, animIdx);
-    }
-    if (layerIdx >= 0) {
-      return getLayerWrapper(layerIdx);
-    }
-    const anim = new IAnimation('');
-    return { name: '', getAnimation() { return anim; } };
-  };
-
-  // --- thisScene ---
-  globalThis.thisScene = {
-    getLayer(nameOrIdx) {
-      if (typeof nameOrIdx === 'number') {
-        const direct = getLayerWrapper(nameOrIdx | 0);
-        if (direct) return direct;
-        const byId = __wpe.findLayerById(nameOrIdx);
-        return byId >= 0 ? getLayerWrapper(byId) : null;
-      }
-      if (typeof nameOrIdx === 'string') {
-        const idx = __wpe.findLayer(nameOrIdx);
-        return idx >= 0 ? getLayerWrapper(idx) : null;
-      }
-      return null;
-    },
-    enumerateLayers() {
-      const n = __wpe.layerCount();
-      const out = new Array(n);
-      for (let i = 0; i < n; i++) out[i] = getLayerWrapper(i);
-      return out;
-    },
-    getLayerIndex(layerOrName) {
-      if (layerOrName && typeof layerOrName._idx === 'number') return layerOrName._idx;
-      if (typeof layerOrName === 'string') return __wpe.findLayer(layerOrName);
-      return -1;
-    },
-    sortLayer(layerOrName, index) {
-      const idx = this.getLayerIndex(layerOrName);
-      if (idx >= 0) __wpe.sortLayer(idx, index | 0);
-    },
-    createLayer(assetOrConfig) {
-      const asset = (typeof assetOrConfig === 'string')
-        ? assetOrConfig
-        : (assetOrConfig && typeof assetOrConfig.name === 'string' ? assetOrConfig.name : '');
-      const idx = __wpe.createLayer(asset);
-      const layer = getLayerWrapper(idx);
-      if (assetOrConfig && typeof assetOrConfig === 'object') {
-        if (assetOrConfig.origin !== undefined) layer.origin = assetOrConfig.origin;
-        if (assetOrConfig.scale !== undefined) layer.scale = assetOrConfig.scale;
-        if (assetOrConfig.angles !== undefined) layer.angles = assetOrConfig.angles;
-        if (assetOrConfig.visible !== undefined) layer.visible = assetOrConfig.visible;
-        if (assetOrConfig.alpha !== undefined) layer.alpha = assetOrConfig.alpha;
-        if (assetOrConfig.color !== undefined) layer.color = assetOrConfig.color;
-      }
-      return layer;
-    },
-    destroyLayer(layer) {
-      const idx = this.getLayerIndex(layer);
-      if (idx >= 0) __wpe.destroyLayer(idx);
-    },
-    getInitialLayerConfig(name) {
-      const l = this.getLayer(name);
-      if (!l) return null;
-      return {
-        name: l.name,
-        origin: l.originalOrigin,
-        scale: l.scale,
-        angles: l.angles,
-        visible: l.visible,
-        alpha: l.alpha,
-        color: l.color,
-        size: l.size
-      };
-    },
-    camera: {
-      origin: new Vec3(0, 0, 0),
-      center: new Vec3(0, 0, 0),
-      up: new Vec3(0, 1, 0)
-    },
-    ambientColor: new Vec3(1, 1, 1),
-    clearColor: new Vec3(0, 0, 0),
-    bloom: true,
-    fov: 50,
-    parallax: true
-  };
-
-  // --- engine ---
-  globalThis.engine = {
-    AUDIO_RESOLUTION_16: 16,
-    AUDIO_RESOLUTION_32: 32,
-    AUDIO_RESOLUTION_64: 64,
-    userProperties: {},
-    get frametime() { return frame.frametime; },
-    get runtime() { return frame.runtime; },
-    get timeOfDay() { return frame.timeOfDay; },
-    get canvasSize() { return new Vec2(frame.canvasW, frame.canvasH); },
-    get screenResolution() { return new Vec2(frame.canvasW, frame.canvasH); },
-    isRunningInEditor() { return false; },
-    isDesktopDevice() { return true; },
-    isMobileDevice() { return false; },
-    isWallpaper() { return true; },
-    isScreensaver() { return false; },
-    isPortrait() { return frame.canvasH > frame.canvasW; },
-    isLandscape() { return frame.canvasW >= frame.canvasH; },
-    registerAudioBuffers(res) { return makeAudioBuffer(res); },
-    setTimeout(fn, ms) { return scheduleTimeout(fn, ms); },
-    openUserShortcut() {}
-  };
-
-  // --- input ---
-  globalThis.input = {
-    get cursorWorldPosition() { return new Vec2(frame.cursorX, frame.cursorY); },
-    get cursorScreenPosition() {
-      return new Vec2(
-        frame.canvasW > 0 ? frame.cursorX / frame.canvasW : 0,
-        frame.canvasH > 0 ? frame.cursorY / frame.canvasH : 0
-      );
-    },
-    get cursorLeftDown() { return !!frame.cursorDown; }
-  };
-
-  // --- localStorage (preserves Vec2/Vec3/Vec4 round-tripping!) ---
-  function serializeStorageVal(v) {
-    if (v instanceof Vec4) return JSON.stringify({ __wpe_t: 'v4', v: [v.x, v.y, v.z, v.w] });
-    if (v instanceof Vec3) return JSON.stringify({ __wpe_t: 'v3', v: [v.x, v.y, v.z] });
-    if (v instanceof Vec2) return JSON.stringify({ __wpe_t: 'v2', v: [v.x, v.y] });
-    return JSON.stringify(v);
-  }
-  function deserializeStorageVal(raw) {
-    if (raw === null || raw === undefined) return undefined;
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && parsed.__wpe_t) {
-        if (parsed.__wpe_t === 'v2') return new Vec2(parsed.v[0], parsed.v[1]);
-        if (parsed.__wpe_t === 'v3') return new Vec3(parsed.v[0], parsed.v[1], parsed.v[2]);
-        if (parsed.__wpe_t === 'v4') return new Vec4(parsed.v[0], parsed.v[1], parsed.v[2], parsed.v[3]);
-      }
-      return parsed;
-    } catch (_) {
-      return raw;
-    }
-  }
-  globalThis.localStorage = {
-    LOCATION_SCREEN: 0,
-    LOCATION_GLOBAL: 1,
-    get(key) { return deserializeStorageVal(__wpe.storageGet(String(key))); },
-    set(key, val) {
-      if (val === undefined) { __wpe.storageRemove(String(key)); return; }
-      __wpe.storageSet(String(key), serializeStorageVal(val));
-    },
-    remove(key) { __wpe.storageRemove(String(key)); },
-    delete(key) { __wpe.storageRemove(String(key)); },
-    clear() { __wpe.storageClear(); },
-    getItem(key) { return this.get(key); },
-    setItem(key, val) { this.set(key, val); },
-    removeItem(key) { this.remove(key); }
-  };
-
-  // --- console ---
-  function fmtArgs(args) {
-    const parts = [];
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i];
-      if (typeof a === 'string') { parts.push(a); continue; }
-      try { parts.push(a && typeof a.toString === 'function' && a.toString !== Object.prototype.toString ? a.toString() : JSON.stringify(a)); }
-      catch (_) { parts.push(String(a)); }
-    }
-    return parts.join(' ');
-  }
-  globalThis.console = {
-    log(...args) { __wpe.log(0, fmtArgs(args)); },
-    debug(...args) { __wpe.log(0, fmtArgs(args)); },
-    info(...args) { __wpe.log(1, fmtArgs(args)); },
-    warn(...args) { __wpe.log(2, fmtArgs(args)); },
-    error(...args) { __wpe.log(3, fmtArgs(args)); }
-  };
-
-  if (!globalThis.shared || typeof globalThis.shared !== 'object') {
-    globalThis.shared = {};
-  }
-})();
-"#;
+const BRIDGE_RUNTIME_JS: &str = include_str!("bridge.js");
 
 const FALLBACK_BASECLASSES_JS: &str = r#"
 const _Epsilon = 0.00001;
@@ -2606,6 +2593,41 @@ globalThis.MediaPlaybackEvent = MediaPlaybackEvent;
 globalThis.shared = {};
 "#;
 
+const MODULE_EXTENSIONS_PATCH_JS: &str = r#"
+(function() {
+  const wm = globalThis.__wpe_modules && globalThis.__wpe_modules.WEMath;
+  if (wm) {
+    if (typeof wm.fract !== 'function') wm.fract = function(x) { return x - Math.floor(x); };
+    if (typeof wm.mod !== 'function') wm.mod = function(x, y) { return y !== 0 ? ((x % y) + y) % y : 0; };
+    if (typeof wm.step !== 'function') wm.step = function(edge, x) { return x < edge ? 0.0 : 1.0; };
+  }
+  const wv = globalThis.__wpe_modules && globalThis.__wpe_modules.WEVector;
+  if (wv) {
+    if (typeof wv.angleVector3 !== 'function') {
+      wv.angleVector3 = function(angles) {
+        const pitch = ((angles && angles.x) || 0) * (Math.PI / 180.0);
+        const yaw = ((angles && angles.y) || 0) * (Math.PI / 180.0);
+        const cp = Math.cos(pitch);
+        return new Vec3(cp * Math.cos(yaw), Math.sin(pitch), cp * Math.sin(yaw));
+      };
+    }
+    if (typeof wv.vectorAngle3 !== 'function') {
+      wv.vectorAngle3 = function(v) {
+        const vx = (v && v.x) || 0;
+        const vy = (v && v.y) || 0;
+        const vz = (v && v.z) || 0;
+        const horiz = Math.hypot(vx, vz);
+        return new Vec3(
+          Math.atan2(vy, horiz) * (180.0 / Math.PI),
+          Math.atan2(vz, vx) * (180.0 / Math.PI),
+          0
+        );
+      };
+    }
+  }
+})();
+"#;
+
 const FALLBACK_WEMATH_JS: &str = r#"
 'use strict';
 export let deg2rad = Math.PI / 180;
@@ -2615,6 +2637,9 @@ export function smoothStep(min, max, v) {
   return x * x * (3 - 2 * x);
 }
 export function mix(a, b, v) { return a + (b - a) * v; }
+export function fract(x) { return x - Math.floor(x); }
+export function mod(x, y) { return y !== 0 ? ((x % y) + y) % y : 0; }
+export function step(edge, x) { return x < edge ? 0.0 : 1.0; }
 "#;
 
 const FALLBACK_WEVECTOR_JS: &str = r#"
@@ -2626,6 +2651,23 @@ export function angleVector2(angle) {
 }
 export function vectorAngle2(direction) {
   return Math.atan2(direction.y, direction.x) * WEMath.rad2deg;
+}
+export function angleVector3(angles) {
+  const pitch = ((angles && angles.x) || 0) * WEMath.deg2rad;
+  const yaw = ((angles && angles.y) || 0) * WEMath.deg2rad;
+  const cp = Math.cos(pitch);
+  return new Vec3(cp * Math.cos(yaw), Math.sin(pitch), cp * Math.sin(yaw));
+}
+export function vectorAngle3(v) {
+  const vx = (v && v.x) || 0;
+  const vy = (v && v.y) || 0;
+  const vz = (v && v.z) || 0;
+  const horiz = Math.hypot(vx, vz);
+  return new Vec3(
+    Math.atan2(vy, horiz) * WEMath.rad2deg,
+    Math.atan2(vz, vx) * WEMath.rad2deg,
+    0
+  );
 }
 "#;
 

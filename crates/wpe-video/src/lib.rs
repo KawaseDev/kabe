@@ -1,7 +1,7 @@
 pub mod decoder;
 pub mod gif;
 
-pub use decoder::{DecodedFrame, DmaBufFrame, DmaBufPlane, HwBackend, VideoDecoder, VideoInfo};
+pub use decoder::{DecodedFrame, DmaBufFrame, DmaBufPlane, HwBackend, VideoDecoder, VideoInfo, YuvFrame};
 pub use gif::{AnimatedImage, ImageFrame};
 
 #[cfg(test)]
@@ -272,5 +272,28 @@ mod tests {
             .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
             .count();
         assert!(non_black > 1000, "expected non-black downscaled frame");
+    }
+    #[test]
+    fn plain_baseline_h264_decodes_in_hardware_like_in_software() {
+        let path = workshop_path("3839018419/202611140029.mp4");
+        if !path.exists() {
+            return;
+        }
+        let mut hw = VideoDecoder::open_file(&path, true).expect("open with hardware");
+        let mut sw = VideoDecoder::open_file(&path, false).expect("open in software");
+        assert_eq!(hw.info().hw_backend, HwBackend::Vaapi);
+        assert_eq!(sw.info().hw_backend, HwBackend::None);
+
+        for _ in 0..5 {
+            hw.advance().expect("hardware frame");
+            sw.advance().expect("software frame");
+        }
+        let (hw, sw) = (hw.current_planes().unwrap(), sw.current_planes().unwrap());
+        assert_eq!((hw.width, hw.height, hw.matrix, hw.full_range), (sw.width, sw.height, 709, false));
+        let ((hw_luma, hw_stride), (sw_luma, sw_stride)) = (hw.planes[0], sw.planes[0]);
+        for y in 0..hw.height as usize {
+            let row = |luma: &[u8], stride: u32| luma[y * stride as usize..][..hw.width as usize].to_vec();
+            assert!(row(hw_luma, hw_stride) == row(sw_luma, sw_stride), "luma row {y} differs");
+        }
     }
 }

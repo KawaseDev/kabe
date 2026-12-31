@@ -1,6 +1,7 @@
 pub mod client;
 pub mod dmabuf;
 pub mod hyprland;
+pub mod wake;
 
 pub use client::{
     BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, DiscoveredGlobals, DiscoveredOutput, MonitorRequest,
@@ -15,6 +16,7 @@ pub use hyprland::{
     DEFAULT_CURSOR_POLL_INTERVAL, HyprlandTracker, MonitorHyprState, is_relevant_socket2_event,
     parse_cursor_pos, parse_monitors_and_clients_json, resolve_hyprland_sockets,
 };
+pub use wake::{Waker, wake_fd};
 
 #[cfg(test)]
 mod tests {
@@ -174,7 +176,7 @@ mod tests {
 
     #[test]
     fn hyprland_live_ipc_smoke_test() {
-        let tracker = HyprlandTracker::connect(true);
+        let tracker = HyprlandTracker::connect(true, Waker::new().unwrap());
         if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() || !tracker.is_available() {
             eprintln!("skipping live Hyprland IPC checks (no Hyprland session in test env)");
             assert!(!tracker.is_occluded("DP-2"));

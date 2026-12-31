@@ -1,20 +1,163 @@
 use std::ffi::{c_int, c_long, c_uint, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Result, anyhow};
 use glam::{Vec2, Vec3};
 use glow::HasContext;
 use libloading::Library;
-use rusttype::{Font, Scale, point};
 use tracing::{debug, warn};
 use wpe_core::AssetResolver;
 
 const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
-/// Wallpaper Engine renders text at 288 DPI (4.0 logical pixels per `pointsize` unit),
-/// verified against `arcane-nine.otf`, `FreePixel.ttf`, and `Pixeltype.ttf` bounding boxes.
-const WE_POINTSIZE_TO_PX: f32 = 4.0;
+const MAX_TEXT_TEXTURE: u32 = 8192;
+
+/// One visual line after wrapping. `wrapped` lines continue in the next one.
+#[derive(Debug, PartialEq)]
+struct TextLine {
+    text: String,
+    wrapped: bool,
+}
+
+/// Word-wraps `text` when `max_width` is `Some(w)` (`w > 0.0`), clamps to `max_rows` when
+/// `max_rows > 0`, and optionally appends `"..."` when `limit_use_ellipsis` truncates lines.
+fn wrap_and_truncate_lines<F>(
+    text: &str,
+    max_width: Option<f32>,
+    max_rows: u32,
+    limit_use_ellipsis: bool,
+    mut measure_char: F,
+) -> Vec<TextLine>
+where
+    F: FnMut(char) -> f32,
+{
+    let raw_paragraphs: Vec<&str> = if text.is_empty() {
+        vec![""]
+    } else {
+        text.split('\n').collect()
+    };
+
+    let mut lines = Vec::with_capacity(raw_paragraphs.len());
+    let mut truncated = false;
+
+    let wrap_w = max_width.filter(|w| w.is_finite() && *w > 0.0);
+
+    for para in raw_paragraphs {
+        let cleaned: String = para.chars().filter(|&c| c != '\r').collect();
+        let Some(limit) = wrap_w else {
+            lines.push(TextLine { text: cleaned, wrapped: false });
+            continue;
+        };
+
+        if cleaned.is_empty() {
+            lines.push(TextLine { text: String::new(), wrapped: false });
+            continue;
+        }
+
+        // Tokenize preserving whitespace runs so inter-word spacing stays accurate.
+        let mut cur = String::new();
+        let mut cur_w = 0.0f32;
+        let mut chars = cleaned.chars().peekable();
+
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                let mut ws = String::new();
+                let mut ws_w = 0.0f32;
+                while let Some(&c) = chars.peek() {
+                    if !c.is_whitespace() {
+                        break;
+                    }
+                    ws.push(c);
+                    ws_w += measure_char(c);
+                    chars.next();
+                }
+                if !cur.is_empty() && cur_w + ws_w <= limit {
+                    cur.push_str(&ws);
+                    cur_w += ws_w;
+                } else if !cur.is_empty() {
+                    lines.push(TextLine { text: std::mem::take(&mut cur), wrapped: true });
+                    cur_w = 0.0;
+                }
+            } else {
+                let mut word = String::new();
+                let mut word_w = 0.0f32;
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    word.push(c);
+                    word_w += measure_char(c);
+                    chars.next();
+                }
+
+                if cur.is_empty() && word_w <= limit {
+                    cur = word;
+                    cur_w = word_w;
+                } else if cur_w + word_w <= limit {
+                    cur.push_str(&word);
+                    cur_w += word_w;
+                } else {
+                    if !cur.is_empty() {
+                        let trimmed = cur.trim_end().to_string();
+                        if !trimmed.is_empty() {
+                            lines.push(TextLine { text: trimmed, wrapped: true });
+                        }
+                        cur.clear();
+                        cur_w = 0.0;
+                    }
+                    if word_w <= limit {
+                        cur = word;
+                        cur_w = word_w;
+                    } else {
+                        // Break overlong words / CJK runs cleanly at character boundaries.
+                        for c in word.chars() {
+                            let cw = measure_char(c);
+                            if !cur.is_empty() && cur_w + cw > limit {
+                                lines.push(TextLine { text: std::mem::take(&mut cur), wrapped: true });
+                                cur_w = 0.0;
+                            }
+                            cur.push(c);
+                            cur_w += cw;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !cur.is_empty() {
+            lines.push(TextLine { text: cur.trim_end().to_string(), wrapped: false });
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(TextLine { text: String::new(), wrapped: false });
+    }
+
+    if max_rows > 0 && lines.len() > max_rows as usize {
+        lines.truncate(max_rows as usize);
+        truncated = true;
+    }
+
+    if truncated && limit_use_ellipsis {
+        if let Some(last) = lines.last_mut() {
+            let mut measure_str = |s: &str| -> f32 { s.chars().map(&mut measure_char).sum() };
+            let mut trimmed = last.text.trim_end().to_string();
+            let ell = "...";
+            let ell_w = measure_str(ell);
+            if let Some(limit) = wrap_w {
+                while !trimmed.is_empty() && measure_str(&trimmed) + ell_w > limit {
+                    trimmed.pop();
+                }
+                trimmed = trimmed.trim_end().to_string();
+            }
+            trimmed.push_str(ell);
+            last.text = trimmed;
+        }
+    }
+
+    lines
+}
 
 // ============================================================================
 // Dynamic FreeType2 (`libfreetype.so.6`) FFI — supports OTF (CFF), TTF, TTC
@@ -24,22 +167,13 @@ type FtLibrary = *mut c_void;
 type FtFace = *mut c_void;
 type FtError = c_int;
 
-#[repr(C)]
-#[derive(Default)]
-struct FtVector {
-    x: c_long,
-    y: c_long,
-}
-
 // Verified byte offsets on 64-bit Linux (`/usr/include/freetype2/freetype/freetype.h`)
 #[cfg(target_pointer_width = "64")]
 mod ft_abi {
-    pub const FACE_FLAGS_OFF: usize = 16;
     pub const FACE_GLYPH_OFF: usize = 152;
     pub const FACE_SIZE_OFF: usize = 160;
     pub const SIZE_METRICS_OFF: usize = 24;
     pub const METRICS_ASCENDER_OFF: usize = SIZE_METRICS_OFF + 24;
-    pub const METRICS_DESCENDER_OFF: usize = SIZE_METRICS_OFF + 32;
     pub const METRICS_HEIGHT_OFF: usize = SIZE_METRICS_OFF + 40;
     pub const SLOT_ADVANCE_X_OFF: usize = 128;
     pub const SLOT_BITMAP_OFF: usize = 152;
@@ -53,30 +187,25 @@ mod ft_abi {
 }
 
 const FT_LOAD_RENDER: i32 = 0x4;
-const FT_KERNING_DEFAULT: c_uint = 0;
+const FT_LOAD_NO_HINTING: i32 = 0x2;
 const FT_PIXEL_MODE_MONO: u8 = 1;
-const FT_PIXEL_MODE_GRAY: u8 = 2;
-const FT_FACE_FLAG_KERNING: c_long = 0x40;
 
 type FnFtInitFreeType = unsafe extern "C" fn(*mut FtLibrary) -> FtError;
 type FnFtNewMemoryFace =
     unsafe extern "C" fn(FtLibrary, *const u8, c_long, c_long, *mut FtFace) -> FtError;
 type FnFtDoneFace = unsafe extern "C" fn(FtFace) -> FtError;
-type FnFtSetPixelSizes = unsafe extern "C" fn(FtFace, c_uint, c_uint) -> FtError;
+type FnFtSetCharSize = unsafe extern "C" fn(FtFace, c_long, c_long, c_uint, c_uint) -> FtError;
 type FnFtGetCharIndex = unsafe extern "C" fn(FtFace, c_ulong) -> c_uint;
 type FnFtLoadGlyph = unsafe extern "C" fn(FtFace, c_uint, i32) -> FtError;
-type FnFtGetKerning =
-    unsafe extern "C" fn(FtFace, c_uint, c_uint, c_uint, *mut FtVector) -> FtError;
 
 struct FtRuntime {
     _lib: Library,
     ft_lib: FtLibrary,
     new_memory_face: FnFtNewMemoryFace,
     done_face: FnFtDoneFace,
-    set_pixel_sizes: FnFtSetPixelSizes,
+    set_char_size: FnFtSetCharSize,
     get_char_index: FnFtGetCharIndex,
     load_glyph: FnFtLoadGlyph,
-    get_kerning: FnFtGetKerning,
 }
 
 // SAFETY: All calls into `FtRuntime` are serialized through the global `Mutex`.
@@ -94,10 +223,9 @@ fn ft_runtime() -> Option<&'static Mutex<FtRuntime>> {
             let init: FnFtInitFreeType = *lib.get(b"FT_Init_FreeType\0").ok()?;
             let new_memory_face: FnFtNewMemoryFace = *lib.get(b"FT_New_Memory_Face\0").ok()?;
             let done_face: FnFtDoneFace = *lib.get(b"FT_Done_Face\0").ok()?;
-            let set_pixel_sizes: FnFtSetPixelSizes = *lib.get(b"FT_Set_Pixel_Sizes\0").ok()?;
+            let set_char_size: FnFtSetCharSize = *lib.get(b"FT_Set_Char_Size\0").ok()?;
             let get_char_index: FnFtGetCharIndex = *lib.get(b"FT_Get_Char_Index\0").ok()?;
             let load_glyph: FnFtLoadGlyph = *lib.get(b"FT_Load_Glyph\0").ok()?;
-            let get_kerning: FnFtGetKerning = *lib.get(b"FT_Get_Kerning\0").ok()?;
 
             let mut ft_lib: FtLibrary = std::ptr::null_mut();
             if init(&mut ft_lib) != 0 || ft_lib.is_null() {
@@ -109,10 +237,9 @@ fn ft_runtime() -> Option<&'static Mutex<FtRuntime>> {
                 ft_lib,
                 new_memory_face,
                 done_face,
-                set_pixel_sizes,
+                set_char_size,
                 get_char_index,
                 load_glyph,
-                get_kerning,
             }))
         })
         .as_ref()
@@ -180,335 +307,376 @@ unsafe fn read_unaligned_at<T: Copy>(base: *const u8, off: usize) -> T {
 }
 
 struct RenderedGlyph {
-    x_pen: f32,
-    bitmap_left: i32,
-    bitmap_top: i32,
+    x: i32,
+    top: i32,
     width: usize,
     rows: usize,
     cov: Vec<u8>,
 }
 
-#[cfg(target_pointer_width = "64")]
-struct FtMetrics {
-    ascent: f32,
-    descent: f32,
-    line_height: f32,
+/// Rasterized text box. `cov` is the glyph coverage, `width * height` bytes.
+struct TextBitmap {
+    width: u32,
+    height: u32,
+    /// Size of the text itself without padding, in unscaled pixels.
+    inner: Vec2,
+    cov: Vec<u8>,
 }
 
+/// Line metrics at the current size of a face: ascender and line height in pixels.
 #[cfg(target_pointer_width = "64")]
-fn ft_face_metrics(face: FtFace, px_height: u32) -> FtMetrics {
+fn line_metrics(face: FtFace) -> (f32, f32) {
+    // SAFETY: a face with a selected size has a valid FT_Size.
     unsafe {
-        let base = face as *const u8;
-        let size_ptr: *const u8 = read_unaligned_at(base, ft_abi::FACE_SIZE_OFF);
-        if size_ptr.is_null() {
-            return FtMetrics {
-                ascent: (px_height as f32) * 0.8,
-                descent: -(px_height as f32) * 0.2,
-                line_height: px_height as f32,
-            };
-        }
-        let asc = (read_unaligned_at::<c_long>(size_ptr, ft_abi::METRICS_ASCENDER_OFF) as f32) / 64.0;
-        let desc = (read_unaligned_at::<c_long>(size_ptr, ft_abi::METRICS_DESCENDER_OFF) as f32) / 64.0;
-        let height = (read_unaligned_at::<c_long>(size_ptr, ft_abi::METRICS_HEIGHT_OFF) as f32) / 64.0;
-        let asc_clamped = if asc.is_finite() && asc > 0.0 {
-            asc
-        } else {
-            (px_height as f32) * 0.8
-        };
-        let desc_clamped = if desc.is_finite() { desc } else { -(px_height as f32) * 0.2 };
-        let lh = if height.is_finite() && height >= asc_clamped - desc_clamped {
-            height
-        } else {
-            (asc_clamped - desc_clamped).max(px_height as f32 * 0.65)
-        };
-        FtMetrics {
-            ascent: asc_clamped,
-            descent: desc_clamped,
-            line_height: lh,
-        }
+        let size: *const u8 = read_unaligned_at(face as *const u8, ft_abi::FACE_SIZE_OFF);
+        let ascender = read_unaligned_at::<c_long>(size, ft_abi::METRICS_ASCENDER_OFF);
+        let height = read_unaligned_at::<c_long>(size, ft_abi::METRICS_HEIGHT_OFF);
+        (ascender as f32 / 64.0, height as f32 / 64.0)
     }
 }
 
-#[cfg(target_pointer_width = "64")]
-#[allow(clippy::too_many_arguments)]
-fn ft_rasterize_text(
-    primary: &FtFaceHandle,
-    fallback_cjk: Option<&FtFaceHandle>,
-    text: &str,
-    px_height: u32,
-    target_w: u32,
-    target_h: u32,
-    pad_x: f32,
-    pad_y: f32,
-    limit_width: bool,
-    halign: &str,
-    valign: &str,
-    opaque_bg: bool,
-    bg_color: Vec3,
-) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
-    let rt_mutex = ft_runtime()?;
-    let rt = rt_mutex.lock().ok()?;
-    let px = px_height.clamp(4, 1024);
+/// One glyph of a shaped line, positions in raster pixels.
+struct Placed {
+    face: usize,
+    gid: c_uint,
+    x: f32,
+    dy: f32,
+}
 
-    unsafe {
-        if (rt.set_pixel_sizes)(primary.face, 0, px) != 0 {
-            return None;
+/// Faces of one text layer at one size. WE measures text at the authored size with unhinted advances cut to whole
+/// pixels, so everything is laid out in those units and multiplied by the supersampling factor.
+#[cfg(target_pointer_width = "64")]
+struct Shaper<'a> {
+    rt: &'a FtRuntime,
+    hb: Option<&'a HbRuntime>,
+    faces: Vec<FtFace>,
+    scale: f32,
+}
+
+#[cfg(target_pointer_width = "64")]
+impl Shaper<'_> {
+    fn face_of(&self, ch: char) -> (usize, c_uint) {
+        for (i, &face) in self.faces.iter().enumerate() {
+            // SAFETY: faces outlive the shaper and calls are serialized by the runtime lock.
+            let gid = unsafe { (self.rt.get_char_index)(face, ch as c_ulong) };
+            if gid != 0 {
+                return (i, gid);
+            }
         }
-        if let Some(fb) = fallback_cjk {
-            let _ = (rt.set_pixel_sizes)(fb.face, 0, px);
+        (0, 0)
+    }
+
+    fn cut(&self, units: f32) -> f32 {
+        (units / 64.0 / self.scale + 0.01).floor()
+    }
+
+    fn advance(&self, face: usize, gid: c_uint) -> f32 {
+        // SAFETY: as above, the glyph slot stays valid until the next load.
+        unsafe {
+            if (self.rt.load_glyph)(self.faces[face], gid, FT_LOAD_NO_HINTING) != 0 {
+                return 0.0;
+            }
+            let slot: *const u8 = read_unaligned_at(self.faces[face] as *const u8, ft_abi::FACE_GLYPH_OFF);
+            self.cut(read_unaligned_at::<c_long>(slot, ft_abi::SLOT_ADVANCE_X_OFF) as f32)
         }
     }
 
-    let metrics = ft_face_metrics(primary.face, px);
-    let has_kerning = unsafe {
-        let flags: c_long = read_unaligned_at(primary.face as *const u8, ft_abi::FACE_FLAGS_OFF);
-        (flags & FT_FACE_FLAG_KERNING) != 0
-    };
-
-    let lines_raw: Vec<&str> = if text.is_empty() {
-        vec![""]
-    } else {
-        text.split('\n').collect()
-    };
-
-    // (effective_line_w, left_shift, glyphs)
-    let mut laid_lines: Vec<(f32, f32, Vec<RenderedGlyph>)> = Vec::with_capacity(lines_raw.len());
-    let mut max_line_w = 0.0f32;
-
-    for line in &lines_raw {
-        let mut cursor_x = 0.0f32;
-        let mut min_ink_x = 0.0f32;
-        let mut max_ink_x = 0.0f32;
-        let mut glyphs = Vec::with_capacity(line.len());
-        let mut prev_primary_gid: c_uint = 0;
-
-        for ch in line.chars() {
-            if ch == '\r' {
-                continue;
+    /// Lay out one line, returns its glyphs and width in unscaled pixels.
+    fn shape(&self, line: &str, spacing: f32, extra_per_space: f32) -> (Vec<Placed>, f32) {
+        let mut out = Vec::with_capacity(line.len());
+        let mut pen = 0.0f32;
+        let mut run_start = 0usize;
+        let mut run_face = None;
+        let mut runs = Vec::new();
+        for (at, ch) in line.char_indices() {
+            // spaces stay in the run they are in
+            let face = if ch.is_whitespace() { run_face.unwrap_or(0) } else { self.face_of(ch).0 };
+            if run_face.is_some_and(|f| f != face) {
+                runs.push((run_face.unwrap_or(0), &line[run_start..at]));
+                run_start = at;
             }
-            let primary_gid = unsafe { (rt.get_char_index)(primary.face, ch as c_ulong) };
-            let (face_to_use, gid) = if primary_gid == 0 && !ch.is_whitespace() {
-                if let Some(fb) = fallback_cjk {
-                    let fb_gid = unsafe { (rt.get_char_index)(fb.face, ch as c_ulong) };
-                    if fb_gid != 0 {
-                        prev_primary_gid = 0;
-                        (fb.face, fb_gid)
-                    } else {
-                        prev_primary_gid = 0;
-                        (primary.face, primary_gid)
-                    }
-                } else {
-                    prev_primary_gid = 0;
-                    (primary.face, primary_gid)
-                }
-            } else {
-                if has_kerning && prev_primary_gid != 0 && primary_gid != 0 {
-                    let mut kern = FtVector::default();
-                    let rc = unsafe {
-                        (rt.get_kerning)(
-                            primary.face,
-                            prev_primary_gid,
-                            primary_gid,
-                            FT_KERNING_DEFAULT,
-                            &mut kern,
-                        )
-                    };
-                    if rc == 0 {
-                        cursor_x += (kern.x as f32) / 64.0;
-                    }
-                }
-                prev_primary_gid = primary_gid;
-                (primary.face, primary_gid)
-            };
+            run_face = Some(face);
+        }
+        runs.push((run_face.unwrap_or(0), &line[run_start..]));
 
-            let rc = unsafe { (rt.load_glyph)(face_to_use, gid, FT_LOAD_RENDER) };
-            if rc != 0 {
-                continue;
-            }
-
-            unsafe {
-                let slot_ptr: *const u8 =
-                    read_unaligned_at(face_to_use as *const u8, ft_abi::FACE_GLYPH_OFF);
-                if slot_ptr.is_null() {
-                    continue;
-                }
-                let adv_x =
-                    (read_unaligned_at::<c_long>(slot_ptr, ft_abi::SLOT_ADVANCE_X_OFF) as f32)
-                        / 64.0;
-                let rows = read_unaligned_at::<u32>(slot_ptr, ft_abi::BITMAP_ROWS_OFF) as usize;
-                let width = read_unaligned_at::<u32>(slot_ptr, ft_abi::BITMAP_WIDTH_OFF) as usize;
-                let pitch = read_unaligned_at::<i32>(slot_ptr, ft_abi::BITMAP_PITCH_OFF);
-                let buf_ptr: *const u8 = read_unaligned_at(slot_ptr, ft_abi::BITMAP_BUFFER_OFF);
-                let pixel_mode = read_unaligned_at::<u8>(slot_ptr, ft_abi::BITMAP_PIXEL_MODE_OFF);
-                let bitmap_left = read_unaligned_at::<i32>(slot_ptr, ft_abi::SLOT_BITMAP_LEFT_OFF);
-                let bitmap_top = read_unaligned_at::<i32>(slot_ptr, ft_abi::SLOT_BITMAP_TOP_OFF);
-
-                if width > 0 && rows > 0 && !buf_ptr.is_null() {
-                    let gx0_f = cursor_x + (bitmap_left as f32);
-                    let gx1_f = gx0_f + (width as f32);
-                    min_ink_x = min_ink_x.min(gx0_f);
-                    max_ink_x = max_ink_x.max(gx1_f);
-
-                    let mut cov = vec![0u8; width * rows];
-                    let abs_pitch = pitch.unsigned_abs() as usize;
-                    for y in 0..rows {
-                        let row_idx = if pitch >= 0 { y } else { rows - 1 - y };
-                        let row_ptr = buf_ptr.add(row_idx * abs_pitch);
-                        match pixel_mode {
-                            FT_PIXEL_MODE_GRAY => {
-                                std::ptr::copy_nonoverlapping(
-                                    row_ptr,
-                                    cov.as_mut_ptr().add(y * width),
-                                    width,
-                                );
-                            }
-                            FT_PIXEL_MODE_MONO => {
-                                for x in 0..width {
-                                    let byte = *row_ptr.add(x >> 3);
-                                    let bit = (byte >> (7 - (x & 7))) & 1;
-                                    cov[y * width + x] = if bit != 0 { 255 } else { 0 };
-                                }
-                            }
-                            _ => {
-                                for x in 0..width {
-                                    cov[y * width + x] = *row_ptr.add(x);
-                                }
-                            }
+        for (face, run) in runs {
+            let shaped = self.hb.and_then(|hb| hb.shape(self.faces[face], run));
+            match shaped {
+                Some(glyphs) => {
+                    for g in glyphs {
+                        out.push(Placed { face, gid: g.gid, x: pen + self.cut(g.dx), dy: self.cut(g.dy) });
+                        pen += self.cut(g.advance) + spacing;
+                        if run.as_bytes().get(g.cluster) == Some(&b' ') {
+                            pen += extra_per_space;
                         }
                     }
-                    glyphs.push(RenderedGlyph {
-                        x_pen: cursor_x,
-                        bitmap_left,
-                        bitmap_top,
-                        width,
-                        rows,
-                        cov,
-                    });
                 }
-
-                cursor_x += adv_x;
+                None => {
+                    for ch in run.chars() {
+                        // SAFETY: as above.
+                        let gid = unsafe { (self.rt.get_char_index)(self.faces[face], ch as c_ulong) };
+                        out.push(Placed { face, gid, x: pen, dy: 0.0 });
+                        pen += self.advance(face, gid) + spacing;
+                        if ch == ' ' {
+                            pen += extra_per_space;
+                        }
+                    }
+                }
             }
         }
-        let left_shift = (-min_ink_x).max(0.0);
-        let eff_line_w = max_ink_x.max(cursor_x) + left_shift;
-        max_line_w = max_line_w.max(eff_line_w);
-        laid_lines.push((eff_line_w, left_shift, glyphs));
+        (out, (pen - spacing).max(0.0))
     }
 
-    drop(rt);
-
-    let text_block_h = if laid_lines.len() <= 1 {
-        (metrics.ascent - metrics.descent).max(metrics.line_height)
-    } else {
-        (laid_lines.len() as f32) * metrics.line_height
-    };
-    let needed_w = ((max_line_w + pad_x * 2.0).ceil() as u32).max(2);
-    let needed_h = ((text_block_h + pad_y * 2.0).ceil() as u32).max(2);
-
-    let raw_w = if target_w > 0 {
-        if limit_width {
-            target_w
-        } else {
-            target_w.max(needed_w)
-        }
-    } else {
-        needed_w
-    };
-    let raw_h = if target_h > 0 {
-        target_h.max(needed_h)
-    } else {
-        needed_h
-    };
-    let tex_w = raw_w.clamp(2, 2048);
-    let tex_h = raw_h.clamp(2, 2048);
-
-    let mut pixels = vec![0u8; (tex_w as usize) * (tex_h as usize) * 4];
-    if opaque_bg {
-        let br = (bg_color.x.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let bg = (bg_color.y.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let bb = (bg_color.z.clamp(0.0, 1.0) * 255.0).round() as u8;
-        for px in pixels.chunks_exact_mut(4) {
-            px[0] = br;
-            px[1] = bg;
-            px[2] = bb;
-            px[3] = 255;
+    fn render(&self, face: usize, gid: c_uint) -> Option<RenderedGlyph> {
+        // SAFETY: as above, the bitmap is copied before the slot is reused.
+        unsafe {
+            if (self.rt.load_glyph)(self.faces[face], gid, FT_LOAD_RENDER | FT_LOAD_NO_HINTING) != 0 {
+                return None;
+            }
+            let slot: *const u8 = read_unaligned_at(self.faces[face] as *const u8, ft_abi::FACE_GLYPH_OFF);
+            let rows = read_unaligned_at::<u32>(slot, ft_abi::BITMAP_ROWS_OFF) as usize;
+            let width = read_unaligned_at::<u32>(slot, ft_abi::BITMAP_WIDTH_OFF) as usize;
+            let pitch = read_unaligned_at::<i32>(slot, ft_abi::BITMAP_PITCH_OFF) as isize;
+            let buffer: *const u8 = read_unaligned_at(slot, ft_abi::BITMAP_BUFFER_OFF);
+            let mode = read_unaligned_at::<u8>(slot, ft_abi::BITMAP_PIXEL_MODE_OFF);
+            if width == 0 || rows == 0 || buffer.is_null() {
+                return None;
+            }
+            let mut cov = vec![0u8; width * rows];
+            for (y, out) in cov.chunks_exact_mut(width).enumerate() {
+                let row = if pitch >= 0 { y } else { rows - 1 - y };
+                let src = buffer.offset(row as isize * pitch.abs());
+                if mode == FT_PIXEL_MODE_MONO {
+                    for (x, o) in out.iter_mut().enumerate() {
+                        *o = if *src.add(x >> 3) >> (7 - (x & 7)) & 1 != 0 { 255 } else { 0 };
+                    }
+                } else {
+                    std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), width);
+                }
+            }
+            Some(RenderedGlyph {
+                x: read_unaligned_at::<i32>(slot, ft_abi::SLOT_BITMAP_LEFT_OFF),
+                top: read_unaligned_at::<i32>(slot, ft_abi::SLOT_BITMAP_TOP_OFF),
+                width,
+                rows,
+                cov,
+            })
         }
     }
+}
 
-    let start_y = match valign.to_ascii_lowercase().as_str() {
-        "top" => pad_y,
-        "bottom" => ((tex_h as f32) - pad_y - text_block_h).max(0.0),
-        _ => (((tex_h as f32) - text_block_h) * 0.5).max(0.0),
-    };
+#[cfg(target_pointer_width = "64")]
+fn rasterize_text(faces: &[&FtFaceHandle], text: &str, style: &TextStyle, scale: f32) -> Option<TextBitmap> {
+    let rt = ft_runtime()?.lock().ok()?;
+    let point_units = (style.pointsize * scale * 64.0).round().max(64.0) as c_long;
+    for f in faces {
+        // SAFETY: the face is alive and calls are serialized by the lock.
+        if unsafe { (rt.set_char_size)(f.face, 0, point_units, 300, 300) } != 0 {
+            return None;
+        }
+    }
+    let shaper = Shaper { rt: &rt, hb: hb_runtime(), faces: faces.iter().map(|f| f.face).collect(), scale };
+    let (ascender, line_height) = line_metrics(faces[0].face);
+    let ascender = ascender / scale;
+    let line_height = (line_height / scale + 0.01).floor() + style.spacing.y;
 
-    for (line_idx, (line_w, left_shift, glyphs)) in laid_lines.into_iter().enumerate() {
-        let start_x = match halign.to_ascii_lowercase().as_str() {
-            "left" => pad_x + left_shift,
-            "right" => ((tex_w as f32) - pad_x - line_w + left_shift).max(0.0),
-            _ => (((tex_w as f32) - line_w) * 0.5 + left_shift).max(0.0),
+    let mut advances = std::collections::HashMap::<char, f32>::new();
+    let lines = wrap_and_truncate_lines(text, style.max_width, style.max_rows, style.ellipsis, |ch| {
+        *advances.entry(ch).or_insert_with(|| {
+            let (face, gid) = shaper.face_of(ch);
+            shaper.advance(face, gid) + style.spacing.x
+        })
+    });
+
+    let mut shaped = Vec::with_capacity(lines.len());
+    let mut text_w = 0.0f32;
+    for line in &lines {
+        let (mut glyphs, mut width) = shaper.shape(&line.text, style.spacing.x, 0.0);
+        if let (true, true, Some(limit)) = (style.justify, line.wrapped, style.max_width) {
+            let spaces = line.text.matches(' ').count();
+            if spaces > 0 && width < limit {
+                (glyphs, width) = shaper.shape(&line.text, style.spacing.x, (limit - width) / spaces as f32);
+            }
+        }
+        text_w = text_w.max(width);
+        shaped.push((glyphs, width));
+    }
+
+    let inner = Vec2::new(text_w.max(2.0), (line_height * lines.len() as f32).max(2.0));
+    // WE aligns the block from the first ascender to the last baseline and leaves out what hangs below
+    let below = inner.y - line_height * (lines.len() - 1) as f32 - ascender;
+    let first_baseline = ascender
+        + match style.valign {
+            VAlign::Top => 0.0,
+            VAlign::Center => below * 0.5,
+            VAlign::Bottom => below,
         };
-        let baseline_y = start_y + (line_idx as f32) * metrics.line_height + metrics.ascent;
-
+    let mut glyph_bitmaps = Vec::new();
+    // ink that hangs out of the line box, like descenders and italics
+    let mut bleed = Vec2::ZERO;
+    for (row, (glyphs, line_w)) in shaped.into_iter().enumerate() {
+        let start = match style.halign {
+            HAlign::Left => 0.0,
+            HAlign::Center => ((inner.x - line_w) * 0.5).floor(),
+            HAlign::Right => inner.x - line_w,
+        };
+        let baseline = first_baseline + line_height * row as f32;
         for g in glyphs {
-            let gx0 = (start_x + g.x_pen).round() as i32 + g.bitmap_left;
-            let gy0 = baseline_y.round() as i32 - g.bitmap_top;
+            let Some(bitmap) = shaper.render(g.face, g.gid) else {
+                continue;
+            };
+            let x = ((start + g.x) * scale).round() as i32 + bitmap.x;
+            let y = ((baseline - g.dy) * scale).round() as i32 - bitmap.top;
+            let low = Vec2::new(x as f32, y as f32);
+            let high = low + Vec2::new(bitmap.width as f32, bitmap.rows as f32);
+            bleed = bleed.max(-low).max(high - inner * scale);
+            glyph_bitmaps.push((x, y, bitmap));
+        }
+    }
 
-            for dy in 0..g.rows {
-                let py = gy0 + dy as i32;
-                if py < 0 || py >= tex_h as i32 {
-                    continue;
-                }
-                let row_off = (py as usize) * (tex_w as usize);
-                let src_row = dy * g.width;
-                for dx in 0..g.width {
-                    let px_x = gx0 + dx as i32;
-                    if px_x < 0 || px_x >= tex_w as i32 {
-                        continue;
-                    }
-                    let a = g.cov[src_row + dx];
-                    if a == 0 {
-                        continue;
-                    }
-                    let off = (row_off + (px_x as usize)) * 4;
-                    if opaque_bg {
-                        let af = (a as f32) / 255.0;
-                        let inv = 1.0 - af;
-                        pixels[off] = (255.0 * af + (pixels[off] as f32) * inv).round() as u8;
-                        pixels[off + 1] =
-                            (255.0 * af + (pixels[off + 1] as f32) * inv).round() as u8;
-                        pixels[off + 2] =
-                            (255.0 * af + (pixels[off + 2] as f32) * inv).round() as u8;
-                        pixels[off + 3] = 255;
-                    } else {
-                        pixels[off] = 255;
-                        pixels[off + 1] = 255;
-                        pixels[off + 2] = 255;
-                        pixels[off + 3] = pixels[off + 3].max(a);
-                    }
+    let border = (style.padding * scale).max(bleed).ceil();
+    let full = inner * scale + border * 2.0;
+    let width = (full.x.ceil() as u32).clamp(2, MAX_TEXT_TEXTURE);
+    let height = (full.y.ceil() as u32).clamp(2, MAX_TEXT_TEXTURE);
+    let mut cov = vec![0u8; width as usize * height as usize];
+    for (x0, y0, bitmap) in glyph_bitmaps {
+        let (x0, y0) = (x0 + border.x as i32, y0 + border.y as i32);
+        for (dy, src) in bitmap.cov.chunks_exact(bitmap.width).enumerate().take(bitmap.rows) {
+            let y = y0 + dy as i32;
+            if y < 0 || y >= height as i32 {
+                continue;
+            }
+            let row = &mut cov[y as usize * width as usize..][..width as usize];
+            for (dx, &c) in src.iter().enumerate() {
+                let x = x0 + dx as i32;
+                if c != 0 && x >= 0 && x < width as i32 {
+                    let out = &mut row[x as usize];
+                    *out = (*out).max(c);
                 }
             }
         }
     }
+    Some(TextBitmap { width, height, inner, cov })
+}
 
-    Some((tex_w, tex_h, raw_w, raw_h, pixels))
+#[cfg(not(target_pointer_width = "64"))]
+fn rasterize_text(_: &[&FtFaceHandle], _: &str, _: &TextStyle, _: f32) -> Option<TextBitmap> {
+    None
 }
 
 // ============================================================================
-// Font asset resolution (FreeType2 primary + rusttype fallback)
+// Dynamic HarfBuzz (`libharfbuzz.so.0`), for the kerning and ligatures of OpenType fonts
+// ============================================================================
+
+#[repr(C)]
+struct HbGlyphInfo {
+    codepoint: u32,
+    mask: u32,
+    cluster: u32,
+    var1: u32,
+    var2: u32,
+}
+
+#[repr(C)]
+struct HbGlyphPosition {
+    x_advance: i32,
+    y_advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+    var: u32,
+}
+
+struct HbGlyph {
+    gid: c_uint,
+    cluster: usize,
+    advance: f32,
+    dx: f32,
+    dy: f32,
+}
+
+struct HbRuntime {
+    _lib: Library,
+    font_create: unsafe extern "C" fn(FtFace) -> *mut c_void,
+    font_set_load_flags: unsafe extern "C" fn(*mut c_void, c_int),
+    font_destroy: unsafe extern "C" fn(*mut c_void),
+    buffer_create: unsafe extern "C" fn() -> *mut c_void,
+    buffer_add_utf8: unsafe extern "C" fn(*mut c_void, *const u8, c_int, c_uint, c_int),
+    buffer_guess: unsafe extern "C" fn(*mut c_void),
+    buffer_destroy: unsafe extern "C" fn(*mut c_void),
+    shape: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, c_uint),
+    glyph_infos: unsafe extern "C" fn(*mut c_void, *mut c_uint) -> *const HbGlyphInfo,
+    glyph_positions: unsafe extern "C" fn(*mut c_void, *mut c_uint) -> *const HbGlyphPosition,
+}
+
+static HB_RUNTIME: OnceLock<Option<HbRuntime>> = OnceLock::new();
+
+fn hb_runtime() -> Option<&'static HbRuntime> {
+    HB_RUNTIME
+        .get_or_init(|| unsafe {
+            let lib = Library::new("libharfbuzz.so.0").ok()?;
+            Some(HbRuntime {
+                font_create: *lib.get(b"hb_ft_font_create_referenced\0").ok()?,
+                font_set_load_flags: *lib.get(b"hb_ft_font_set_load_flags\0").ok()?,
+                font_destroy: *lib.get(b"hb_font_destroy\0").ok()?,
+                buffer_create: *lib.get(b"hb_buffer_create\0").ok()?,
+                buffer_add_utf8: *lib.get(b"hb_buffer_add_utf8\0").ok()?,
+                buffer_guess: *lib.get(b"hb_buffer_guess_segment_properties\0").ok()?,
+                buffer_destroy: *lib.get(b"hb_buffer_destroy\0").ok()?,
+                shape: *lib.get(b"hb_shape\0").ok()?,
+                glyph_infos: *lib.get(b"hb_buffer_get_glyph_infos\0").ok()?,
+                glyph_positions: *lib.get(b"hb_buffer_get_glyph_positions\0").ok()?,
+                _lib: lib,
+            })
+        })
+        .as_ref()
+}
+
+impl HbRuntime {
+    /// Shape one run at the size selected on `face`, values in 1/64 pixels.
+    fn shape(&self, face: FtFace, run: &str) -> Option<Vec<HbGlyph>> {
+        // SAFETY: HarfBuzz objects are created and destroyed here, the arrays are read before that.
+        unsafe {
+            let font = (self.font_create)(face);
+            let buffer = (self.buffer_create)();
+            (self.font_set_load_flags)(font, FT_LOAD_NO_HINTING);
+            (self.buffer_add_utf8)(buffer, run.as_ptr(), run.len() as c_int, 0, run.len() as c_int);
+            (self.buffer_guess)(buffer);
+            (self.shape)(font, buffer, std::ptr::null(), 0);
+            let mut count: c_uint = 0;
+            let infos = (self.glyph_infos)(buffer, &mut count);
+            let positions = (self.glyph_positions)(buffer, &mut count);
+            let glyphs = (!infos.is_null() && !positions.is_null()).then(|| {
+                (0..count as usize)
+                    .map(|i| {
+                        let (info, pos) = (&*infos.add(i), &*positions.add(i));
+                        HbGlyph {
+                            gid: info.codepoint,
+                            cluster: info.cluster as usize,
+                            advance: pos.x_advance as f32,
+                            dx: pos.x_offset as f32,
+                            dy: pos.y_offset as f32,
+                        }
+                    })
+                    .collect()
+            });
+            (self.buffer_destroy)(buffer);
+            (self.font_destroy)(font);
+            glyphs
+        }
+    }
+}
+
+// ============================================================================
+// Font asset resolution
 // ============================================================================
 
 static SYSTEM_SANS_BYTES: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
 static SYSTEM_CJK_BYTES: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+/// Fonts in use by wallpaper directory and font name, a scene often has 100 texts in the same one.
+static SCENE_FONTS: Mutex<Vec<(PathBuf, String, Weak<Vec<u8>>)>> = Mutex::new(Vec::new());
 
 fn read_font_file_bytes(path: &Path) -> Option<Arc<Vec<u8>>> {
     std::fs::read(path).ok().filter(|b| !b.is_empty()).map(Arc::new)
-}
-
-fn load_rusttype_from_bytes(bytes: &[u8]) -> Option<Arc<Font<'static>>> {
-    if let Some(f) = Font::try_from_vec(bytes.to_vec()) {
-        return Some(Arc::new(f));
-    }
-    Font::try_from_vec_and_index(bytes.to_vec(), 0).map(Arc::new)
 }
 
 fn fc_match_path(pattern: &str) -> Option<PathBuf> {
@@ -580,6 +748,18 @@ fn get_system_cjk_bytes() -> Option<Arc<Vec<u8>>> {
 }
 
 fn resolve_font_bytes(resolver: &AssetResolver, font_spec: &str) -> Option<Arc<Vec<u8>>> {
+    let mut fonts = SCENE_FONTS.lock().ok()?;
+    fonts.retain(|(_, _, bytes)| bytes.strong_count() > 0);
+    let loaded = fonts.iter().find(|(dir, spec, _)| *dir == resolver.root_dir && spec == font_spec);
+    if let Some(bytes) = loaded.and_then(|(_, _, bytes)| bytes.upgrade()) {
+        return Some(bytes);
+    }
+    let bytes = find_font_bytes(resolver, font_spec)?;
+    fonts.push((resolver.root_dir.clone(), font_spec.to_string(), Arc::downgrade(&bytes)));
+    Some(bytes)
+}
+
+fn find_font_bytes(resolver: &AssetResolver, font_spec: &str) -> Option<Arc<Vec<u8>>> {
     let trimmed = font_spec.trim();
     if !trimmed.is_empty() {
         let norm = trimmed.replace('\\', "/");
@@ -618,563 +798,269 @@ fn resolve_font_bytes(resolver: &AssetResolver, font_spec: &str) -> Option<Arc<V
     get_system_sans_bytes()
 }
 
-/// Fast, change-cached UTF-8 / CJK / OTF(CFF) / TTF text rasterizer backed by system FreeType2
-/// (`libfreetype.so.6`) with `rusttype` fallback, exact WE 288-DPI point sizing (`pt * 4.0`),
-/// supersampled rasterization, and trilinear/anisotropic mipmaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
+impl HAlign {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Center,
+        }
+    }
+}
+
+impl VAlign {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "top" => Self::Top,
+            "bottom" => Self::Bottom,
+            _ => Self::Center,
+        }
+    }
+}
+
+/// Everything that decides how a text layer is laid out, lengths in scene pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextStyle {
+    pub pointsize: f32,
+    pub halign: HAlign,
+    pub valign: VAlign,
+    /// Empty border around the text. It never moves the text itself.
+    pub padding: Vec2,
+    /// Added to every character advance and line height.
+    pub spacing: Vec2,
+    /// Wrap lines at this width.
+    pub max_width: Option<f32>,
+    /// `0` is unlimited.
+    pub max_rows: u32,
+    pub ellipsis: bool,
+    /// Stretch wrapped lines to `max_width`.
+    pub justify: bool,
+    /// Background colour, multiplied with its brightness already.
+    pub background: Option<Vec3>,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            pointsize: 32.0,
+            halign: HAlign::Center,
+            valign: VAlign::Center,
+            padding: Vec2::ZERO,
+            spacing: Vec2::ZERO,
+            max_width: None,
+            max_rows: 0,
+            ellipsis: false,
+            justify: false,
+            background: None,
+        }
+    }
+}
+
+/// Text layer texture, rasterized with the system FreeType and HarfBuzz whenever text or style change.
 pub struct TextRenderer {
-    ft_primary: Option<FtFaceHandle>,
-    ft_fallback_cjk: Option<FtFaceHandle>,
-    rt_primary: Option<Arc<Font<'static>>>,
-    rt_fallback_cjk: Option<Arc<Font<'static>>>,
+    primary: Option<FtFaceHandle>,
+    fallback: Option<FtFaceHandle>,
     pub tex: glow::Texture,
-    /// Logical text box dimensions (in WE scene pixels, prior to supersampling).
-    pub width: u32,
-    pub height: u32,
-    /// Actual GPU texture dimensions (supersampled).
+    /// Size of the textured quad in scene pixels, with room for ink outside of the line boxes.
+    pub quad: Vec2,
+    /// Size of the text with its padding, what scripts see as the layer size.
+    pub size: Vec2,
+    /// Size of the text alone, in scene pixels. Alignment works on this.
+    pub inner: Vec2,
     pub tex_width: u32,
     pub tex_height: u32,
-    last_text: String,
-    last_pointsize: f32,
-    last_supersample: f32,
-    last_halign: String,
-    last_valign: String,
-    last_target_w: u32,
-    last_target_h: u32,
-    last_pad_x: f32,
-    last_pad_y: f32,
-    last_limit_width: bool,
-    initialized: bool,
+    last: Option<(String, TextStyle, f32)>,
 }
 
 impl TextRenderer {
     pub fn new(gl: &glow::Context, resolver: &AssetResolver, font_spec: &str) -> Result<Self> {
-        let primary_bytes = resolve_font_bytes(resolver, font_spec);
-        let cjk_bytes = get_system_cjk_bytes();
-
-        let mut ft_primary = primary_bytes
-            .as_ref()
-            .and_then(|b| FtFaceHandle::from_bytes(b.clone()));
-        if ft_primary.is_none() && primary_bytes.is_some() {
-            warn!(font = %font_spec, "FreeType failed to open primary font, falling back to system sans");
-            if let Some(sys) = get_system_sans_bytes() {
-                ft_primary = FtFaceHandle::from_bytes(sys);
-            }
-        }
-        let ft_fallback_cjk = cjk_bytes
-            .as_ref()
-            .and_then(|b| FtFaceHandle::from_bytes(b.clone()));
-
-        // Only construct rusttype fallback if FreeType is unavailable.
-        let (rt_primary, rt_fallback_cjk) = if ft_primary.is_none() {
-            let p = primary_bytes
-                .as_deref()
-                .and_then(|b| load_rusttype_from_bytes(b))
-                .or_else(|| get_system_sans_bytes().and_then(|b| load_rusttype_from_bytes(&b)));
-            let c = cjk_bytes
-                .as_deref()
-                .and_then(|b| load_rusttype_from_bytes(b));
-            (p, c)
-        } else {
-            (None, None)
-        };
-
+        let open = |b: Arc<Vec<u8>>| FtFaceHandle::from_bytes(b);
+        let primary = resolve_font_bytes(resolver, font_spec).and_then(open).or_else(|| {
+            warn!(font = %font_spec, "could not open font, using the system sans");
+            get_system_sans_bytes().and_then(open)
+        });
         let tex = unsafe {
             let t = gl
                 .create_texture()
                 .map_err(|e| anyhow!("glCreateTexture failed for text: {e}"))?;
             gl.bind_texture(glow::TEXTURE_2D, Some(t));
-            let empty = [0u8; 4];
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as i32,
-                1,
-                1,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&empty)),
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
+            for (name, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+            }
             gl.bind_texture(glow::TEXTURE_2D, None);
             t
         };
-
         Ok(Self {
-            ft_primary,
-            ft_fallback_cjk,
-            rt_primary,
-            rt_fallback_cjk,
+            primary,
+            fallback: get_system_cjk_bytes().and_then(open),
             tex,
-            width: 1,
-            height: 1,
+            quad: Vec2::ONE,
+            size: Vec2::ONE,
+            inner: Vec2::ONE,
             tex_width: 1,
             tex_height: 1,
-            last_text: String::new(),
-            last_pointsize: -1.0,
-            last_supersample: 1.0,
-            last_halign: String::new(),
-            last_valign: String::new(),
-            last_target_w: 0,
-            last_target_h: 0,
-            last_pad_x: -1.0,
-            last_pad_y: -1.0,
-            last_limit_width: false,
-            initialized: false,
+            last: None,
         })
     }
 
-    /// Rasterize and upload text pixels ONLY if text/pointsize/scale/alignment/size changed.
-    /// `layer_scale` controls supersampling (`max(scale.x, scale.y).clamp(1.0, 4.0)`) so scaled
-    /// text layers (e.g. clocks scaled 2.5x on 4K) stay razor sharp with trilinear mipmaps.
-    /// When `limit_width` is `false`, canvas width automatically expands to fit all glyphs plus
-    /// `padding` (`self.width` / `self.height` are updated to the resulting logical box size).
-    /// Returns `true` if the GPU texture was updated.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_if_needed(
-        &mut self,
-        gl: &glow::Context,
-        text: &str,
-        pointsize: f32,
-        target_size: Vec2,
-        layer_scale: Vec2,
-        halign: &str,
-        valign: &str,
-        padding: Vec2,
-        limit_width: bool,
-        opaque_bg: bool,
-        bg_color: Vec3,
-    ) -> bool {
-        let pt = if pointsize.is_finite() && pointsize > 1.0 {
-            pointsize.clamp(4.0, 512.0)
-        } else {
-            24.0
-        };
-        let target_w = if target_size.x.is_finite() && target_size.x > 1.0 {
-            (target_size.x.round() as u32).clamp(1, 2048)
-        } else {
-            0
-        };
-        let target_h = if target_size.y.is_finite() && target_size.y > 1.0 {
-            (target_size.y.round() as u32).clamp(1, 2048)
-        } else {
-            0
-        };
-        let pad_logical_x = if padding.x.is_finite() {
-            padding.x.clamp(0.0, 256.0)
-        } else {
-            0.0
-        };
-        let pad_logical_y = if padding.y.is_finite() {
-            padding.y.clamp(0.0, 256.0)
-        } else {
-            0.0
-        };
-
-        let raw_ss = if layer_scale.is_finite() {
-            layer_scale.x.abs().max(layer_scale.y.abs()).clamp(1.0, 4.0)
-        } else {
-            1.0
-        };
-        // Quantize supersample factor to 0.25 increments so tiny animation jitter doesn't re-rasterize.
-        let mut ss = (raw_ss * 4.0).round() / 4.0;
-        // Cap supersampled texture dimensions at 2048px per axis.
-        if target_w > 0 {
-            ss = ss.min(2048.0 / (target_w as f32)).max(1.0);
-        }
-        if target_h > 0 {
-            ss = ss.min(2048.0 / (target_h as f32)).max(1.0);
-        }
-
-        if self.initialized
-            && self.last_text == text
-            && (self.last_pointsize - pt).abs() < 0.05
-            && (self.last_supersample - ss).abs() < 0.05
-            && self.last_halign == halign
-            && self.last_valign == valign
-            && self.last_target_w == target_w
-            && self.last_target_h == target_h
-            && (self.last_pad_x - pad_logical_x).abs() < 0.05
-            && (self.last_pad_y - pad_logical_y).abs() < 0.05
-            && self.last_limit_width == limit_width
-        {
+    /// Rasterize and upload when something changed, returns whether it did.
+    /// `layer_scale` raises the raster resolution so enlarged layers stay sharp.
+    pub fn update(&mut self, gl: &glow::Context, text: &str, style: &TextStyle, layer_scale: Vec2) -> bool {
+        // steps of a quarter, so a pulsing layer does not rasterize every frame
+        let scale = (layer_scale.abs().max_element().clamp(1.0, 4.0) * 4.0).round() / 4.0;
+        let scale = if scale.is_finite() { scale } else { 1.0 };
+        if self.last.as_ref().is_some_and(|(t, s, c)| t == text && s == style && *c == scale) {
             return false;
         }
+        self.last = Some((text.to_string(), style.clone(), scale));
 
-        self.last_text.clear();
-        self.last_text.push_str(text);
-        self.last_pointsize = pt;
-        self.last_supersample = ss;
-        self.last_halign.clear();
-        self.last_halign.push_str(halign);
-        self.last_valign.clear();
-        self.last_valign.push_str(valign);
-        self.last_target_w = target_w;
-        self.last_target_h = target_h;
-        self.last_pad_x = pad_logical_x;
-        self.last_pad_y = pad_logical_y;
-        self.last_limit_width = limit_width;
-        self.initialized = true;
-
-        let base_px = (pt * WE_POINTSIZE_TO_PX).clamp(6.0, 1024.0);
-        let mut ss_used = ss;
-
-        let rasterize_at = |s: f32| -> Option<(u32, u32, u32, u32, u32, u32, Vec<u8>)> {
-            let r_px = (base_px * s).clamp(6.0, 1024.0);
-            let r_tw = if target_w > 0 {
-                ((target_w as f32) * s).round().clamp(2.0, 2048.0) as u32
-            } else {
-                0
-            };
-            let r_th = if target_h > 0 {
-                ((target_h as f32) * s).round().clamp(2.0, 2048.0) as u32
-            } else {
-                0
-            };
-            let r_px_x = pad_logical_x * s;
-            let r_px_y = pad_logical_y * s;
-            self.rasterize_freetype(
-                text,
-                r_px.round() as u32,
-                r_tw,
-                r_th,
-                r_px_x,
-                r_px_y,
-                limit_width,
-                halign,
-                valign,
-                opaque_bg,
-                bg_color,
-            )
-            .or_else(|| {
-                self.rasterize_rusttype(
-                    text,
-                    r_px,
-                    r_tw,
-                    r_th,
-                    r_px_x,
-                    r_px_y,
-                    limit_width,
-                    halign,
-                    valign,
-                    opaque_bg,
-                    bg_color,
-                )
-            })
-            .map(|(tw, th, rw, rh, px)| (tw, th, rw, rh, r_tw, r_th, px))
-        };
-
-        let Some((mut tex_w, mut tex_h, raw_w, raw_h, mut raster_target_w, mut raster_target_h, mut pixels)) =
-            rasterize_at(ss_used)
-        else {
+        let faces: Vec<&FtFaceHandle> = self.primary.iter().chain(&self.fallback).collect();
+        if faces.is_empty() {
+            return false;
+        }
+        let Some(mut bitmap) = rasterize_text(&faces, text, style, scale) else {
             return false;
         };
-
-        // If unclipped supersampled text exceeded the 2048px GPU cap, re-rasterize with a lower
-        // supersample factor so every single glyph still fits inside 2048px with zero clipping!
-        if !limit_width && ss_used > 1.0 && (raw_w > 2048 || raw_h > 2048) {
-            let max_raw = raw_w.max(raw_h) as f32;
-            let down = (ss_used * (2044.0 / max_raw)).clamp(1.0, ss_used);
-            if down < ss_used - 0.01 {
-                if let Some((tw2, th2, _, _, rtw2, rth2, px2)) = rasterize_at(down) {
-                    ss_used = down;
-                    tex_w = tw2;
-                    tex_h = th2;
-                    raster_target_w = rtw2;
-                    raster_target_h = rth2;
-                    pixels = px2;
-                }
+        let mut used = scale;
+        let widest = bitmap.width.max(bitmap.height);
+        if widest >= MAX_TEXT_TEXTURE && scale > 1.0 {
+            used = 1.0;
+            match rasterize_text(&faces, text, style, used) {
+                Some(b) => bitmap = b,
+                None => return false,
             }
         }
+        self.upload(gl, &bitmap, style.background);
+        self.tex_width = bitmap.width;
+        self.tex_height = bitmap.height;
+        self.inner = bitmap.inner;
+        self.quad = Vec2::new(bitmap.width as f32, bitmap.height as f32) / used;
+        self.size = (bitmap.inner + style.padding * 2.0).round();
+        true
+    }
 
+    fn upload(&self, gl: &glow::Context, bitmap: &TextBitmap, background: Option<Vec3>) {
+        // plain text is white with the coverage as alpha, one byte per pixel is enough for that
+        let (internal, format, swizzle) = match background {
+            None => (glow::R8, glow::RED, [glow::ONE, glow::ONE, glow::ONE, glow::RED]),
+            Some(_) => (glow::RGB8, glow::RGB, [glow::RED, glow::GREEN, glow::BLUE, glow::ONE]),
+        };
+        let blended;
+        let pixels: &[u8] = match background {
+            None => &bitmap.cov,
+            Some(bg) => {
+                let bg = bg.clamp(Vec3::ZERO, Vec3::ONE) * 255.0;
+                blended = bitmap
+                    .cov
+                    .iter()
+                    .flat_map(|&c| bg.lerp(Vec3::splat(255.0), f32::from(c) / 255.0).to_array())
+                    .map(|v| v.round() as u8)
+                    .collect::<Vec<_>>();
+                &blended
+            }
+        };
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
-                tex_w as i32,
-                tex_h as i32,
+                internal as i32,
+                bitmap.width as i32,
+                bitmap.height as i32,
                 0,
-                glow::RGBA,
+                format,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&pixels)),
+                glow::PixelUnpackData::Slice(Some(pixels)),
             );
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            if tex_w > 1 || tex_h > 1 {
-                gl.generate_mipmap(glow::TEXTURE_2D);
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::LINEAR_MIPMAP_LINEAR as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::LINEAR as i32,
-                );
-                gl.tex_parameter_f32(glow::TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8.0);
-            } else {
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::LINEAR as i32,
-                );
+            for (name, value) in [
+                (glow::TEXTURE_SWIZZLE_R, swizzle[0]),
+                (glow::TEXTURE_SWIZZLE_G, swizzle[1]),
+                (glow::TEXTURE_SWIZZLE_B, swizzle[2]),
+                (glow::TEXTURE_SWIZZLE_A, swizzle[3]),
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
             }
+            gl.generate_mipmap(glow::TEXTURE_2D);
+            gl.tex_parameter_f32(glow::TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8.0);
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
-
-        self.tex_width = tex_w;
-        self.tex_height = tex_h;
-        self.width = if target_w > 0 && tex_w == raster_target_w {
-            target_w
-        } else {
-            ((tex_w as f32) / ss_used).round().max(1.0) as u32
-        };
-        self.height = if target_h > 0 && tex_h == raster_target_h {
-            target_h
-        } else {
-            ((tex_h as f32) / ss_used).round().max(1.0) as u32
-        };
-        true
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    #[allow(clippy::too_many_arguments)]
-    fn rasterize_freetype(
-        &self,
-        text: &str,
-        px_height: u32,
-        target_w: u32,
-        target_h: u32,
-        pad_x: f32,
-        pad_y: f32,
-        limit_width: bool,
-        halign: &str,
-        valign: &str,
-        opaque_bg: bool,
-        bg_color: Vec3,
-    ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
-        let primary = self.ft_primary.as_ref()?;
-        ft_rasterize_text(
-            primary,
-            self.ft_fallback_cjk.as_ref(),
-            text,
-            px_height,
-            target_w,
-            target_h,
-            pad_x,
-            pad_y,
-            limit_width,
-            halign,
-            valign,
-            opaque_bg,
-            bg_color,
-        )
-    }
-
-    #[cfg(not(target_pointer_width = "64"))]
-    #[allow(clippy::too_many_arguments)]
-    fn rasterize_freetype(
-        &self,
-        _text: &str,
-        _px_height: u32,
-        _target_w: u32,
-        _target_h: u32,
-        _pad_x: f32,
-        _pad_y: f32,
-        _limit_width: bool,
-        _halign: &str,
-        _valign: &str,
-        _opaque_bg: bool,
-        _bg_color: Vec3,
-    ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
-        None
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn rasterize_rusttype(
-        &self,
-        text: &str,
-        px_height: f32,
-        target_w: u32,
-        target_h: u32,
-        pad_x: f32,
-        pad_y: f32,
-        limit_width: bool,
-        halign: &str,
-        valign: &str,
-        opaque_bg: bool,
-        bg_color: Vec3,
-    ) -> Option<(u32, u32, u32, u32, Vec<u8>)> {
-        let primary = self.rt_primary.as_ref()?;
-        let scale = Scale::uniform(px_height);
-        let v_metrics = primary.v_metrics(scale);
-        let line_height = (v_metrics.ascent - v_metrics.descent + v_metrics.line_gap).max(px_height);
-
-        let lines_raw: Vec<&str> = if text.is_empty() {
-            vec![""]
-        } else {
-            text.split('\n').collect()
-        };
-
-        let mut laid_lines: Vec<(f32, f32, Vec<rusttype::PositionedGlyph<'_>>)> =
-            Vec::with_capacity(lines_raw.len());
-        let mut max_line_w = 0.0f32;
-
-        for line in &lines_raw {
-            let mut cursor_x = 0.0f32;
-            let mut min_ink_x = 0.0f32;
-            let mut max_ink_x = 0.0f32;
-            let mut glyphs = Vec::with_capacity(line.len());
-            let mut prev_primary_id = None;
-            for ch in line.chars() {
-                if ch == '\r' {
-                    continue;
-                }
-                let primary_g = primary.glyph(ch);
-                let use_fallback = primary_g.id().0 == 0 && !ch.is_whitespace();
-                let base_g = if use_fallback {
-                    if let Some(ref cjk) = self.rt_fallback_cjk {
-                        prev_primary_id = None;
-                        cjk.glyph(ch)
-                    } else {
-                        primary_g
-                    }
-                } else {
-                    if let Some(prev) = prev_primary_id {
-                        cursor_x += primary.pair_kerning(scale, prev, primary_g.id());
-                    }
-                    prev_primary_id = Some(primary_g.id());
-                    primary_g
-                };
-                let scaled = base_g.scaled(scale);
-                let h_metrics = scaled.h_metrics();
-                let positioned = scaled.positioned(point(cursor_x, v_metrics.ascent));
-                if let Some(bb) = positioned.pixel_bounding_box() {
-                    min_ink_x = min_ink_x.min(bb.min.x as f32);
-                    max_ink_x = max_ink_x.max(bb.max.x as f32);
-                }
-                cursor_x += h_metrics.advance_width;
-                glyphs.push(positioned);
-            }
-            let left_shift = (-min_ink_x).max(0.0);
-            let eff_line_w = max_ink_x.max(cursor_x) + left_shift;
-            max_line_w = max_line_w.max(eff_line_w);
-            laid_lines.push((eff_line_w, left_shift, glyphs));
-        }
-
-        let total_text_h = (laid_lines.len() as f32) * line_height;
-        let needed_w = ((max_line_w + pad_x * 2.0).ceil() as u32).max(2);
-        let needed_h = ((total_text_h + pad_y * 2.0).ceil() as u32).max(2);
-
-        let raw_w = if target_w > 0 {
-            if limit_width {
-                target_w
-            } else {
-                target_w.max(needed_w)
-            }
-        } else {
-            needed_w
-        };
-        let raw_h = if target_h > 0 {
-            target_h.max(needed_h)
-        } else {
-            needed_h
-        };
-        let tex_w = raw_w.clamp(2, 2048);
-        let tex_h = raw_h.clamp(2, 2048);
-
-        let mut pixels = vec![0u8; (tex_w as usize) * (tex_h as usize) * 4];
-        if opaque_bg {
-            let br = (bg_color.x.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let bg = (bg_color.y.clamp(0.0, 1.0) * 255.0).round() as u8;
-            let bb = (bg_color.z.clamp(0.0, 1.0) * 255.0).round() as u8;
-            for px in pixels.chunks_exact_mut(4) {
-                px[0] = br;
-                px[1] = bg;
-                px[2] = bb;
-                px[3] = 255;
-            }
-        }
-
-        let start_y = match valign.to_ascii_lowercase().as_str() {
-            "top" => pad_y,
-            "bottom" => ((tex_h as f32) - pad_y - total_text_h).max(0.0),
-            _ => (((tex_h as f32) - total_text_h) * 0.5).max(0.0),
-        };
-
-        for (line_idx, (line_w, left_shift, glyphs)) in laid_lines.into_iter().enumerate() {
-            let start_x = match halign.to_ascii_lowercase().as_str() {
-                "left" => pad_x + left_shift,
-                "right" => ((tex_w as f32) - pad_x - line_w + left_shift).max(0.0),
-                _ => (((tex_w as f32) - line_w) * 0.5 + left_shift).max(0.0),
-            };
-            let line_y = start_y + (line_idx as f32) * line_height;
-
-            for item in glyphs {
-                let Some(bb) = item.pixel_bounding_box() else {
-                    continue;
-                };
-                let gx0 = (start_x.round() as i32) + bb.min.x;
-                let gy0 = (line_y.round() as i32) + bb.min.y;
-
-                item.draw(|dx, dy, cov| {
-                    let px_x = gx0 + dx as i32;
-                    let px_y = gy0 + dy as i32;
-                    if px_x < 0 || px_y < 0 || px_x >= tex_w as i32 || px_y >= tex_h as i32 {
-                        return;
-                    }
-                    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    if a == 0 {
-                        return;
-                    }
-                    let off = ((px_y as usize) * (tex_w as usize) + (px_x as usize)) * 4;
-                    if opaque_bg {
-                        let af = cov.clamp(0.0, 1.0);
-                        let inv = 1.0 - af;
-                        pixels[off] = (255.0 * af + (pixels[off] as f32) * inv).round() as u8;
-                        pixels[off + 1] =
-                            (255.0 * af + (pixels[off + 1] as f32) * inv).round() as u8;
-                        pixels[off + 2] =
-                            (255.0 * af + (pixels[off + 2] as f32) * inv).round() as u8;
-                        pixels[off + 3] = 255;
-                    } else {
-                        pixels[off] = 255;
-                        pixels[off + 1] = 255;
-                        pixels[off + 2] = 255;
-                        pixels[off + 3] = pixels[off + 3].max(a);
-                    }
-                });
-            }
-        }
-
-        Some((tex_w, tex_h, raw_w, raw_h, pixels))
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
             gl.delete_texture(self.tex);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap(text: &str, width: Option<f32>, rows: u32, ellipsis: bool) -> Vec<String> {
+        wrap_and_truncate_lines(text, width, rows, ellipsis, |_| 1.0).into_iter().map(|l| l.text).collect()
+    }
+
+    #[test]
+    fn word_wrapping_respects_max_width_and_breaks_long_words() {
+        assert_eq!(wrap("hello world foo", Some(11.0), 0, false), ["hello world", "foo"]);
+        assert_eq!(wrap("abcdefghij", Some(4.0), 0, false), ["abcd", "efgh", "ij"]);
+    }
+
+    #[test]
+    fn max_rows_and_ellipsis_truncate_cleanly() {
+        let lines = wrap("one two three four five", Some(9.0), 2, true);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with("...") && lines[1].len() <= 9);
+        assert_eq!(wrap("a\nb\nc\nd", None, 2, false), ["a", "b"]);
+    }
+
+    /// Box sizes the WE editor saved for these fonts and texts.
+    #[test]
+    fn text_boxes_match_the_editor() {
+        let fonts = std::env::home_dir()
+            .unwrap()
+            .join(".local/share/Steam/steamapps/common/wallpaper_engine/assets/fonts");
+        for (font, text, pointsize, expected) in [
+            ("RobotoMono-Regular.ttf", "12:34", 32.0, (400.0, 175.0)),
+            ("Alcubierre.otf", "12:34", 32.0, (266.0, 156.0)),
+            ("Alcubierre.otf", "12:34", 80.0, (668.0, 390.0)),
+            ("CursedTimerUlil-Aznm.ttf", "12:34", 32.0, (415.0, 145.0)),
+        ] {
+            let Ok(bytes) = std::fs::read(fonts.join(font)) else {
+                continue;
+            };
+            let face = FtFaceHandle::from_bytes(Arc::new(bytes)).unwrap();
+            for scale in [1.0, 2.0] {
+                let style = TextStyle { pointsize, ..Default::default() };
+                let b = rasterize_text(&[&face], text, &style, scale).unwrap();
+                let off = (b.inner - Vec2::from(expected)).abs();
+                assert!(off.x <= 1.0 && off.y <= 1.0, "{font} {text} x{scale}: {} expected {expected:?}", b.inner);
+            }
         }
     }
 }

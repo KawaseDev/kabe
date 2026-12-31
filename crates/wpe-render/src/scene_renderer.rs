@@ -184,10 +184,12 @@ uniform sampler2D g_Texture0;
 uniform vec2 u_UvScale;
 uniform vec2 u_UvOffset;
 uniform int u_ClipOutside;
+uniform int u_FlipY;
 uniform vec3 u_ClearColor;
 layout(location = 0) out vec4 fragColor;
 void main() {
-    vec2 uv = (v_Uv - 0.5) * u_UvScale + 0.5 + u_UvOffset;
+    vec2 base_uv = (u_FlipY != 0) ? vec2(v_Uv.x, 1.0 - v_Uv.y) : v_Uv;
+    vec2 uv = (base_uv - 0.5) * u_UvScale + 0.5 + u_UvOffset;
     if (u_ClipOutside != 0 && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) {
         fragColor = vec4(u_ClearColor, 1.0);
         return;
@@ -1101,6 +1103,7 @@ pub struct SceneRenderer {
     pointer_initialized: bool,
     parallax_pos: Vec2,
     dynamic_effect_scale: f32,
+    last_frame_skipped: bool,
     stats: RenderStats,
 
     // GPU infrastructure
@@ -1257,6 +1260,9 @@ impl SceneRenderer {
                 .map_err(|e| anyhow!("create empty VAO failed: {e}"))?
         };
 
+        #[cfg(target_os = "macos")]
+        let timer_queries: [Option<glow::Query>; 2] = [None, None];
+        #[cfg(not(target_os = "macos"))]
         let timer_queries = unsafe {
             [gl.create_query().ok(), gl.create_query().ok()]
         };
@@ -1817,6 +1823,7 @@ impl SceneRenderer {
             pointer_initialized: false,
             parallax_pos: Vec2::splat(0.5),
             dynamic_effect_scale: 1.0,
+            last_frame_skipped: false,
             stats: RenderStats {
                 shader_errors,
                 total_layers,
@@ -2027,7 +2034,8 @@ impl SceneRenderer {
         // Only decode/upload video & GIF textures actually referenced by currently visible layers!
         let textures_changed = self.update_visible_animated_textures(dt);
 
-        if !self.frame_differs(&audio, textures_changed) {
+        self.last_frame_skipped = !self.frame_differs(&audio, textures_changed);
+        if self.last_frame_skipped {
             self.script_engine.state_mut().clear_dirty_flags();
             self.pointer_left_clicked = false;
             return Ok(self.master_fbo.tex);
@@ -2139,14 +2147,34 @@ impl SceneRenderer {
         Ok(self.master_fbo.tex)
     }
 
+    /// Whether the last `update_and_render` found nothing to redraw, so nothing has to be presented.
+    pub fn last_frame_skipped(&self) -> bool {
+        self.last_frame_skipped
+    }
+
+    /// Change the power dependent quality without reloading the scene.
+    pub fn set_power_profile(&mut self, effect_fbo_scale: f32, gpu_budget_ms: f32) {
+        self.perf.effect_fbo_scale = effect_fbo_scale.clamp(0.25, 1.0);
+        self.perf.gpu_budget_ms = gpu_budget_ms.max(1.0);
+        self.effect_budget = budget::EffectBudget::new(self.perf.gpu_budget_ms, self.perf.fps);
+        self.dynamic_effect_scale = 1.0;
+    }
+
     /// Blit the rendered master FBO texture to any monitor's backbuffer (`dst_w x dst_h`)
     /// in ONE single fullscreen triangle draw call with exact aspect scaling & clamp mode.
-    pub fn blit_to_screen(
+    pub fn blit_to_screen(&self, dst_w: u32, dst_h: u32, scaling: ScalingMode, clamp: ClampMode) {
+        self.blit_to_fbo(None, dst_w, dst_h, scaling, clamp, false);
+    }
+
+    /// Same blit into any framebuffer. `flip_y` is for top-down targets such as an `IOSurface`.
+    pub fn blit_to_fbo(
         &self,
+        target_fbo: Option<glow::Framebuffer>,
         dst_w: u32,
         dst_h: u32,
         scaling: ScalingMode,
         clamp: ClampMode,
+        flip_y: bool,
     ) {
         let dw = dst_w.max(1) as f32;
         let dh = dst_h.max(1) as f32;
@@ -2178,7 +2206,7 @@ impl SceneRenderer {
         };
 
         unsafe {
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, target_fbo);
             self.gl.viewport(0, 0, dst_w as i32, dst_h as i32);
             self.gl.disable(glow::BLEND);
             self.gl.disable(glow::DEPTH_TEST);
@@ -2203,6 +2231,7 @@ impl SceneRenderer {
                     0
                 },
             );
+            self.builtin_blit.set_i32(&self.gl, "u_FlipY", flip_y as i32);
             self.builtin_blit
                 .set_vec3(&self.gl, "u_ClearColor", self.clear_color);
 

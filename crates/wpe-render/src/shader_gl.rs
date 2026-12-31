@@ -405,6 +405,8 @@ impl ProgramCache {
 }
 
 fn compile_shader_stage(gl: &glow::Context, stage: u32, src: &str) -> Result<glow::Shader> {
+    #[cfg(target_os = "macos")]
+    let src = &src.replace("#version 450 core", "#version 410 core");
     unsafe {
         let sh = gl
             .create_shader(stage)

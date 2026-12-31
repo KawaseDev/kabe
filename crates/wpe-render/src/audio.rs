@@ -1,4 +1,6 @@
+#[cfg(not(target_os = "macos"))]
 use std::f32::consts::TAU;
+#[cfg(not(target_os = "macos"))]
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -7,7 +9,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(not(target_os = "macos"))]
+use tracing::warn;
 
 /// Snapshot of smoothed left/right audio spectrum bands matching Wallpaper Engine's
 /// `g_AudioSpectrum16/32/64Left/Right` uniforms and SceneScript 16-band buffers.
@@ -35,6 +39,7 @@ impl Default for AudioSpectrum {
 }
 
 // PulseAudio Simple API ABI definitions (loaded dynamically via libpulse-simple.so.0)
+#[cfg(not(target_os = "macos"))]
 #[repr(C)]
 struct PaSampleSpec {
     format: c_int,
@@ -42,6 +47,7 @@ struct PaSampleSpec {
     channels: u8,
 }
 
+#[cfg(not(target_os = "macos"))]
 #[repr(C)]
 struct PaBufferAttr {
     maxlength: u32,
@@ -51,9 +57,12 @@ struct PaBufferAttr {
     fragsize: u32,
 }
 
+#[cfg(not(target_os = "macos"))]
 const PA_SAMPLE_FLOAT32LE: c_int = 5;
+#[cfg(not(target_os = "macos"))]
 const PA_STREAM_RECORD: c_int = 2;
 
+#[cfg(not(target_os = "macos"))]
 type PaSimpleNewFn = unsafe extern "C" fn(
     server: *const c_char,
     name: *const c_char,
@@ -66,9 +75,11 @@ type PaSimpleNewFn = unsafe extern "C" fn(
     error: *mut c_int,
 ) -> *mut c_void;
 
+#[cfg(not(target_os = "macos"))]
 type PaSimpleReadFn =
     unsafe extern "C" fn(s: *mut c_void, data: *mut c_void, bytes: usize, error: *mut c_int) -> c_int;
 
+#[cfg(not(target_os = "macos"))]
 type PaSimpleFreeFn = unsafe extern "C" fn(s: *mut c_void);
 
 /// Optional lightweight audio spectrum capture using dynamically loaded `libpulse-simple.so.0`.
@@ -99,7 +110,23 @@ impl AudioCapture {
             };
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            // System audio loopback on macOS requires Screen Recording / Audio Tap permission.
+            // Keep zero threads and zero battery drain by returning inactive spectrum cleanly.
+            debug!("audio spectrum capture not active on macOS; using zeroed spectrum");
+            return Self {
+                shared,
+                running,
+                paused,
+                thread: None,
+                active: false,
+            };
+        }
+
         // Probe libpulse-simple before spawning a background thread.
+        #[cfg(not(target_os = "macos"))]
+        {
         let lib_ok = unsafe { libloading::Library::new("libpulse-simple.so.0") }.is_ok();
         if !lib_ok {
             debug!("libpulse-simple.so.0 unavailable; using zeroed audio spectrum");
@@ -143,6 +170,7 @@ impl AudioCapture {
             thread: handle,
             active,
         }
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -177,6 +205,7 @@ impl Drop for AudioCapture {
 }
 
 /// Records until stopped, paused or failed. Returns true when it should start again after a pause.
+#[cfg(not(target_os = "macos"))]
 fn audio_worker(
     shared: &RwLock<AudioSpectrum>,
     running: &AtomicBool,
@@ -325,6 +354,7 @@ fn audio_worker(
 }
 
 /// In-place iterative radix-2 Cooley-Tukey FFT (`n` must be a power of 2).
+#[cfg(not(target_os = "macos"))]
 fn fft_radix2_inplace(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);

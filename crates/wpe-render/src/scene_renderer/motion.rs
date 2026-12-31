@@ -285,7 +285,7 @@ impl SceneRenderer {
         }
 
         hash_floats(&mut h, &self.compute_camera_vp().to_cols_array());
-        hash_floats(&mut h, &[self.parallax_pos.x, self.parallax_pos.y, camera_zoom, self.dynamic_effect_scale]);
+        hash_floats(&mut h, &[self.parallax_pos.x, self.parallax_pos.y, camera_zoom, self.dynamic_effect_scale * self.perf.effect_fbo_scale]);
         hash_floats(&mut h, &[self.bloom_strength, self.bloom_threshold]);
         hash_floats(&mut h, &self.bloom_tint.to_array());
         hash_floats(&mut h, &self.clear_color.to_array());

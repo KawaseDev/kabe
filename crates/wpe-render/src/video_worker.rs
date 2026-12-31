@@ -24,7 +24,7 @@ impl VideoSource {
     pub fn duration_sec(&self) -> Option<f64> {
         self.url()
             .and_then(|url| VideoDecoder::header_duration(url.as_ref()))
-            .or_else(|| Some(self.open(false).ok()?.info().duration_sec))
+            .or_else(|| Some(self.open(false).ok()?.info().duration_sec).filter(|&d| d > 0.0))
     }
 
     fn url(&self) -> Option<OsString> {
@@ -41,6 +41,14 @@ impl VideoSource {
     }
 
     fn open(&self, prefer_vaapi: bool) -> Result<VideoDecoder> {
+        // AVFoundation cannot open a part of a file
+        #[cfg(target_os = "macos")]
+        if let Self::FileRange { path, start, end } = self {
+            use std::os::unix::fs::FileExt;
+            let mut bytes = vec![0; (end - start) as usize];
+            std::fs::File::open(path)?.read_exact_at(&mut bytes, *start)?;
+            return VideoDecoder::open_memory(bytes, prefer_vaapi);
+        }
         match (self, self.url()) {
             (Self::Memory(bytes), _) => VideoDecoder::open_memory(bytes.to_vec(), prefer_vaapi),
             (_, url) => VideoDecoder::open_file(url.unwrap_or_default().as_ref(), prefer_vaapi),

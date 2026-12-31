@@ -18,11 +18,17 @@ wpe-script = { path = "../wpe-script" }
 wpe-particles = { path = "../wpe-particles" }
 wpe-video = { path = "../wpe-video" }
 wpe-render = { path = "../wpe-render" }
-wpe-wayland = { path = "../wpe-wayland" }
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 image.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wpe-wayland = { path = "../wpe-wayland" }
 khronos-egl.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wpe-macos = { path = "../wpe-macos" }
+glow.workspace = true

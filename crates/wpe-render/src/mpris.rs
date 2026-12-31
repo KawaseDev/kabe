@@ -11,6 +11,7 @@
 
 use std::cell::Cell;
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -212,6 +213,7 @@ fn follow_players(shared: &Arc<Shared>) {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         // dont leave playerctl behind when we get killed
+        #[cfg(target_os = "linux")]
         unsafe {
             cmd.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);

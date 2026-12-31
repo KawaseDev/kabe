@@ -44,8 +44,11 @@ pub struct TranspiledShader {
 }
 
 fn build_preamble(stage: &ParsedStage, kind: ShaderStage) -> String {
+    #[cfg(target_os = "macos")]
+    let mut s = String::from("#version 410 core\n");
+    #[cfg(not(target_os = "macos"))]
     let mut s = String::from("#version 450 core\n");
-    if kind == ShaderStage::Vertex && stage.uses_viewport_index {
+    if cfg!(not(target_os = "macos")) && kind == ShaderStage::Vertex && stage.uses_viewport_index {
         s.push_str("#extension GL_ARB_shader_viewport_layer_array : enable\n");
     }
     if kind == ShaderStage::Fragment && (stage.uses_frag_color || !stage.has_custom_frag_out) {

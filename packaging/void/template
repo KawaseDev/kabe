@@ -1,18 +1,18 @@
 # Template file for 'kabe'
 pkgname=kabe
-version=0.2.0
+version=0.3.0
 revision=1
 build_style=cargo
 build_helper=qemu
 hostmakedepends="pkg-config clang"
 makedepends="ffmpeg6-devel libva-devel wayland-devel MesaLib-devel freetype-devel"
-depends="ffmpeg6 libva wayland MesaLib freetype"
+depends="ffmpeg6 libva wayland MesaLib freetype harfbuzz"
 short_desc="Wayland-native Wallpaper Engine renderer in Rust"
 maintainer="KawaseDev <https://github.com/KawaseDev>"
 license="MIT"
 homepage="https://github.com/KawaseDev/kabe"
 distfiles="https://github.com/KawaseDev/kabe/archive/refs/tags/v${version}.tar.gz"
-checksum=74addb03910e6fd4e0f10e25de68c4a3f48f13e8320ea990e3f1c6c46e685862
+checksum=c88398e0133d8a81233db6ba3b72bf2c6af1a1d7cca5a0ede922df498e87d2ac
 
 do_build() {
 	cargo build --release --locked --target ${RUST_TARGET} -p wpe-cli

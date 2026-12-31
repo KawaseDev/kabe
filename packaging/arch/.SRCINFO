@@ -1,6 +1,6 @@
 pkgbase = kabe
 	pkgdesc = Wayland-native Wallpaper Engine renderer in Rust with zero-copy VA-API & NVDEC video
-	pkgver = 0.2.0
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/KawaseDev/kabe
 	arch = x86_64
@@ -13,12 +13,16 @@ pkgbase = kabe
 	depends = freetype2
 	depends = gcc-libs
 	depends = glibc
+	depends = harfbuzz
 	depends = libva
 	depends = mesa
 	depends = wayland
-	optdepends = libpulse: audio spectrum visualization (or pipewire-pulse)
+	optdepends = libpulse: ambient sound and audio visualization (or pipewire-pulse)
+	optdepends = playerctl: media widgets
+	optdepends = curl: album art from web players
+	optdepends = fontconfig: system fonts for text layers
 	options = !lto
-	source = kabe-0.2.0.tar.gz::https://github.com/KawaseDev/kabe/archive/refs/tags/v0.2.0.tar.gz
-	sha256sums = 74addb03910e6fd4e0f10e25de68c4a3f48f13e8320ea990e3f1c6c46e685862
+	source = kabe-0.3.0.tar.gz::https://github.com/KawaseDev/kabe/archive/refs/tags/v0.3.0.tar.gz
+	sha256sums = c88398e0133d8a81233db6ba3b72bf2c6af1a1d7cca5a0ede922df498e87d2ac
 
 pkgname = kabe
